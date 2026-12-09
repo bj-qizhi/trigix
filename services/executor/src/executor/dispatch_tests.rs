@@ -130,7 +130,7 @@ mod tests {
             node_type: NodeType::Wait,
             config: Some(serde_json::json!({ "mode": "duration", "seconds": 0 })),
         };
-        let r = execute_wait(&node, &make_context("{}"), None).await;
+        let r = execute_wait(&node, &make_context("{}"), None, false).await;
         assert_eq!(r.status, execution_core::NodeStatus::Succeeded);
     }
 
@@ -141,7 +141,7 @@ mod tests {
             node_type: NodeType::Wait,
             config: Some(serde_json::json!({ "mode": "resume" })),
         };
-        let r = execute_wait(&node, &make_context("{}"), None).await;
+        let r = execute_wait(&node, &make_context("{}"), None, false).await;
         assert_eq!(r.status, execution_core::NodeStatus::Failed);
     }
 

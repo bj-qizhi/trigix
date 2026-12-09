@@ -396,6 +396,7 @@ pub struct DispatchingNodeExecutor {
     egress_policy: EgressPolicy,
     ai_runtime_base_url: Option<String>,
     approval_gate: Option<Arc<ApprovalGate>>,
+    durable_suspension: bool,
     browser_runtime: Option<BrowserRuntimeClient>,
 }
 
@@ -416,12 +417,21 @@ impl DispatchingNodeExecutor {
             egress_policy,
             ai_runtime_base_url,
             approval_gate: None,
+            durable_suspension: false,
             browser_runtime: BrowserRuntimeClient::from_env(),
         }
     }
 
     pub fn with_approval_gate(mut self, gate: Arc<ApprovalGate>) -> Self {
         self.approval_gate = Some(gate);
+        self
+    }
+
+    /// When enabled, `Approval` and `Wait` nodes return a durable suspension
+    /// result so the platform can persist checkpoints, release the worker, and
+    /// resume the workflow later (including across process restarts).
+    pub fn with_durable_suspension(mut self, enabled: bool) -> Self {
+        self.durable_suspension = enabled;
         self
     }
 }
@@ -433,18 +443,31 @@ impl NodeExecutor for DispatchingNodeExecutor {
         context: &'a ExecutionContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = NodeExecutionResult> + Send + 'a>> {
         Box::pin(async move {
-            // Approval nodes bypass retry/timeout — they block until a human acts.
+            // Approval nodes bypass retry/timeout — they suspend durably when
+            // enabled, or block on the in-memory gate in legacy/test mode.
             if runtime_kind(&node.node_type) == NodeRuntimeKind::Approval {
+                if self.durable_suspension {
+                    return NodeExecutionResult::suspended(
+                        execution_core::SuspensionKind::Approval,
+                        None,
+                    );
+                }
                 return match &self.approval_gate {
                     Some(gate) => execute_approval(context, gate).await,
                     None => NodeExecutionResult::failed("Approval gate not configured"),
                 };
             }
 
-            // Wait nodes also bypass retry/timeout: they either sleep for a
-            // duration or suspend until resumed via the (approval) resume gate.
+            // Wait nodes also bypass retry/timeout: they either suspend durably
+            // (duration or resume) or fall back to in-process sleep/gate.
             if runtime_kind(&node.node_type) == NodeRuntimeKind::Wait {
-                return execute_wait(node, context, self.approval_gate.as_deref()).await;
+                return execute_wait(
+                    node,
+                    context,
+                    self.approval_gate.as_deref(),
+                    self.durable_suspension,
+                )
+                .await;
             }
 
             let max_retries = node_config_u64(node, "max_retries").unwrap_or(0).min(5) as u32;
@@ -853,7 +876,7 @@ async fn dispatch_builtin(
         // Approval is handled before dispatch; reaching here means no gate was configured.
         NodeType::Approval => NodeExecutionResult::failed("Approval gate not configured"),
         // Wait is handled before dispatch; reaching here means duration mode with no gate.
-        NodeType::Wait => execute_wait(node, context, None).await,
+        NodeType::Wait => execute_wait(node, context, None, false).await,
     }
 }
 
@@ -880,6 +903,7 @@ async fn execute_wait(
     node: &Node,
     context: &ExecutionContext,
     gate: Option<&ApprovalGate>,
+    durable_suspension: bool,
 ) -> NodeExecutionResult {
     let raw = node.config.clone().unwrap_or_default();
     let cfg = resolve_config_strings(&raw, context);
@@ -889,23 +913,32 @@ async fn execute_wait(
         .unwrap_or("duration");
 
     match mode {
-        "resume" => match gate {
-            Some(gate) => {
-                let waiter = gate.register(context.execution_id.clone()).await;
-                match waiter.wait().await {
-                    // Any approval/rejection signal resumes the run (the signal itself is the event).
-                    ApprovalWaitOutcome::Approved | ApprovalWaitOutcome::Rejected => {
-                        NodeExecutionResult::succeeded(
-                            serde_json::json!({ "resumed": true, "mode": "resume" }).to_string(),
-                        )
-                    }
-                    ApprovalWaitOutcome::Cancelled => {
-                        NodeExecutionResult::failed("Execution cancelled while waiting to resume")
+        "resume" => {
+            if durable_suspension {
+                return NodeExecutionResult::suspended(
+                    execution_core::SuspensionKind::WaitResume,
+                    None,
+                );
+            }
+            match gate {
+                Some(gate) => {
+                    let waiter = gate.register(context.execution_id.clone()).await;
+                    match waiter.wait().await {
+                        // Any approval/rejection signal resumes the run (the signal itself is the event).
+                        ApprovalWaitOutcome::Approved | ApprovalWaitOutcome::Rejected => {
+                            NodeExecutionResult::succeeded(
+                                serde_json::json!({ "resumed": true, "mode": "resume" })
+                                    .to_string(),
+                            )
+                        }
+                        ApprovalWaitOutcome::Cancelled => NodeExecutionResult::failed(
+                            "Execution cancelled while waiting to resume",
+                        ),
                     }
                 }
+                None => NodeExecutionResult::failed("Wait resume mode requires the resume gate"),
             }
-            None => NodeExecutionResult::failed("Wait resume mode requires the resume gate"),
-        },
+        }
         _ => {
             // Duration mode: prefer an absolute `until`, else relative `seconds`.
             let secs = if let Some(until) = cfg.get("until").and_then(|v| v.as_str()) {
@@ -925,6 +958,17 @@ async fn execute_wait(
             };
             // Guard against pathologically long holds (cap at 30 days).
             let secs = secs.min(60 * 60 * 24 * 30);
+            if durable_suspension && secs > 0 {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let resume_at = now.saturating_add(secs);
+                return NodeExecutionResult::suspended(
+                    execution_core::SuspensionKind::WaitDuration { waited_secs: secs },
+                    Some(resume_at),
+                );
+            }
             if !sleep_cancellable(Duration::from_secs(secs)).await {
                 return NodeExecutionResult::failed("Execution cancelled during wait");
             }

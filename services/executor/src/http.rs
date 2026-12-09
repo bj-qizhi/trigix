@@ -19,8 +19,8 @@ use workflow_core::{GraphError, WorkflowGraph};
 
 use crate::executor::DispatchingNodeExecutor;
 use crate::runtime::{
-    run_workflow_for_tenant, run_workflow_with_progress_for_tenant, ExecutionReport,
-    NodeProgressCallback, NodeReport, RuntimeError, TokenSink, TOKEN_SINK,
+    run_workflow_from_checkpoint, CheckpointMode, ExecutionReport, NodeProgressCallback,
+    NodeReport, NoopProgress, RuntimeError, TokenSink, TOKEN_SINK,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,6 +32,10 @@ pub struct RunExecutionRequest {
     pub input_json: String,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub prior_results: Vec<NodeReport>,
+    #[serde(default)]
+    pub durable_suspension: bool,
 }
 
 #[derive(Clone)]
@@ -91,7 +95,9 @@ async fn run_execution_stream(
     Json(request): Json<RunExecutionRequest>,
 ) -> Sse<ReceiverStream<Result<SseEvent, Infallible>>> {
     let (tx, rx) = mpsc::channel::<Result<SseEvent, Infallible>>(256);
-    let node_executor = (*state.executor).clone();
+    let node_executor = (*state.executor)
+        .clone()
+        .with_durable_suspension(request.durable_suspension);
     let active = Arc::clone(&state.active);
     let active_key = execution_key(&request.tenant_id, &request.execution_id);
     let cleanup_key = active_key.clone();
@@ -139,7 +145,7 @@ async fn run_execution_stream(
                     Some(tenant_id.clone()),
                     TOKEN_SINK.scope(
                         Some(sink),
-                        run_workflow_with_progress_for_tenant(
+                        run_workflow_from_checkpoint(
                             tenant_id,
                             request.execution_id,
                             &request.graph,
@@ -147,6 +153,8 @@ async fn run_execution_stream(
                             &node_executor,
                             &progress,
                             request.dry_run,
+                            &request.prior_results,
+                            CheckpointMode::ResumeSuspended,
                         ),
                     ),
                 ),
@@ -195,7 +203,9 @@ async fn run_execution(
 ) -> Result<Json<ExecutionReport>, ApiError> {
     validate_request(&request)?;
 
-    let node_executor = (*state.executor).clone();
+    let node_executor = (*state.executor)
+        .clone()
+        .with_durable_suspension(request.durable_suspension);
     let active_key = execution_key(&request.tenant_id, &request.execution_id);
     let cancel_token = execution_core::CancellationToken::new();
     if let Ok(mut executions) = state.active.lock() {
@@ -209,13 +219,16 @@ async fn run_execution(
             Some(cancel_token.clone()),
             execution_core::TENANT_ID.scope(
                 Some(tenant_id.clone()),
-                run_workflow_for_tenant(
+                run_workflow_from_checkpoint(
                     tenant_id,
                     request.execution_id,
                     &request.graph,
                     request.input_json,
                     &node_executor,
+                    &NoopProgress,
                     request.dry_run,
+                    &request.prior_results,
+                    CheckpointMode::ResumeSuspended,
                 ),
             ),
         )

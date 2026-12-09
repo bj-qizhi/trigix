@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::token_usage::TokenUsageStore;
 use execution_core::{
-    run_workflow_with_progress_for_tenant, ExecutionReport, NodeProgressCallback, NodeReport,
+    run_workflow_from_checkpoint, CheckpointMode, ExecutionReport, NodeProgressCallback,
+    NodeReport, SuspensionKind,
 };
 use execution_core::{ExecutionStatus, NodeStatus};
 use serde::{Deserialize, Serialize};
@@ -76,6 +77,15 @@ pub struct ExecutionRecord {
     pub completed_node_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retried_from: Option<String>,
+    /// Node ID currently holding a durable suspension (`Approval` or `Wait`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended_node_id: Option<String>,
+    /// Durable suspension kind (`approval`, `wait_resume`, or `wait_duration:<secs>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension_kind: Option<String>,
+    /// Unix timestamp (seconds) when a timed `Wait` node is due to resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<u64>,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -159,6 +169,38 @@ pub trait ExecutionStore: Clone + Send + Sync + 'static {
         tenant_id: &str,
         execution_id: &str,
         report: ExecutionReport,
+    ) -> impl std::future::Future<Output = Result<ExecutionRecord, ExecutionError>> + Send;
+
+    /// Durably park an execution at a suspended Approval/Wait node, persisting
+    /// completed node checkpoints and releasing the worker.
+    fn suspend(
+        &self,
+        tenant_id: &str,
+        execution_id: &str,
+        report: ExecutionReport,
+    ) -> impl std::future::Future<Output = Result<ExecutionRecord, ExecutionError>> + Send;
+
+    /// Atomically claim a `waiting_approval` execution for resumption, writing
+    /// the resolved suspended node's checkpoint and transitioning back to
+    /// `running`. Returns `Ok(None)` if another caller already claimed it.
+    fn claim_resume(
+        &self,
+        tenant_id: &str,
+        execution_id: &str,
+        node_result: NodeExecutionRecord,
+    ) -> impl std::future::Future<Output = Result<Option<ExecutionRecord>, ExecutionError>> + Send;
+
+    /// List all durably suspended timed-wait executions whose `resume_at <= now_unix`.
+    fn list_due_resumes(
+        &self,
+        now_unix: u64,
+    ) -> impl std::future::Future<Output = Result<Vec<ExecutionRecord>, ExecutionError>> + Send;
+
+    /// Look up a durably suspended execution by ID alone (used only in
+    /// unauthenticated dev/test mode when no tenant claim or body tenant_id is supplied).
+    fn get_suspended_by_id(
+        &self,
+        execution_id: &str,
     ) -> impl std::future::Future<Output = Result<ExecutionRecord, ExecutionError>> + Send;
 
     fn fail(
@@ -285,12 +327,46 @@ where
 
     pub async fn start(
         &self,
+        request: StartExecutionRequest,
+    ) -> Result<ExecutionRecord, ExecutionError> {
+        self.start_from_checkpoint(request, Vec::new()).await
+    }
+
+    /// Start a new execution pre-seeded with persisted node checkpoints (e.g.
+    /// `Succeeded` and `Skipped` nodes copied from a failed run when retrying
+    /// with `resume_from_checkpoint: true`).
+    pub async fn start_from_checkpoint(
+        &self,
         mut request: StartExecutionRequest,
+        seed_node_results: Vec<NodeExecutionRecord>,
     ) -> Result<ExecutionRecord, ExecutionError> {
         validate_start_request(&request)?;
         let runtime_graph = request.runtime_graph.take();
-        let record = self.store.create(request).await?;
+        let mut record = self.store.create(request).await?;
+        for seeded in &seed_node_results {
+            let _ = self
+                .store
+                .append_node_result(&record.tenant_id, &record.id, seeded.clone())
+                .await;
+        }
+        if !seed_node_results.is_empty() {
+            record.completed_node_count = seed_node_results
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.status,
+                        NodeStatus::Succeeded | NodeStatus::Failed | NodeStatus::Skipped
+                    )
+                })
+                .count() as u32;
+            record.node_results = seed_node_results;
+        }
 
+        self.dispatch_record(&record, runtime_graph);
+        Ok(record)
+    }
+
+    fn dispatch_record(&self, record: &ExecutionRecord, runtime_graph: Option<WorkflowGraph>) {
         let executor = self.executor.clone();
         let store = self.store.clone();
         let mut exec_record = record.clone();
@@ -322,8 +398,149 @@ where
             executions.insert(active_key, handle.abort_handle());
         }
         let _ = start_tx.send(());
+    }
 
-        Ok(record)
+    /// Resume a durably suspended `Approval` or `Wait` execution. Atomically
+    /// claims the `waiting_approval -> running` transition, records the
+    /// suspended node's resolved checkpoint, and re-dispatches remaining nodes
+    /// (or immediately finishes as `Failed` on an uncaught approval rejection).
+    pub async fn resume_suspended(
+        &self,
+        tenant_id: &str,
+        execution_id: &str,
+        approved: bool,
+        runtime_graph: Option<WorkflowGraph>,
+    ) -> Result<ExecutionRecord, ExecutionError> {
+        let current = self.store.get(tenant_id, execution_id).await?;
+        if current.status != ExecutionStatus::WaitingApproval {
+            return Err(ExecutionError::NotFound);
+        }
+        let suspended_node_id = current
+            .suspended_node_id
+            .clone()
+            .ok_or(ExecutionError::NotFound)?;
+        let kind = current
+            .suspension_kind
+            .as_deref()
+            .and_then(decode_suspension_kind)
+            .unwrap_or(SuspensionKind::Approval);
+        let node_type = current
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.id == suspended_node_id)
+            .map(|n| node_type_to_str(&n.node_type).to_string())
+            .unwrap_or_else(|| "approval".to_string());
+
+        let resolved_node = match kind {
+            SuspensionKind::Approval => {
+                if approved {
+                    NodeExecutionRecord {
+                        node_id: suspended_node_id.clone(),
+                        node_type,
+                        status: NodeStatus::Succeeded,
+                        output_json: Some(r#"{"approved":true}"#.to_string()),
+                        error: None,
+                        duration_ms: 0,
+                        started_at_ms: 0,
+                        retry_count: 0,
+                    }
+                } else {
+                    NodeExecutionRecord {
+                        node_id: suspended_node_id.clone(),
+                        node_type,
+                        status: NodeStatus::Failed,
+                        output_json: None,
+                        error: Some("Rejected by approver".to_string()),
+                        duration_ms: 0,
+                        started_at_ms: 0,
+                        retry_count: 0,
+                    }
+                }
+            }
+            SuspensionKind::WaitResume => NodeExecutionRecord {
+                node_id: suspended_node_id.clone(),
+                node_type,
+                status: NodeStatus::Succeeded,
+                output_json: Some(
+                    serde_json::json!({ "resumed": true, "mode": "resume" }).to_string(),
+                ),
+                error: None,
+                duration_ms: 0,
+                started_at_ms: 0,
+                retry_count: 0,
+            },
+            SuspensionKind::WaitDuration { waited_secs } => NodeExecutionRecord {
+                node_id: suspended_node_id.clone(),
+                node_type,
+                status: NodeStatus::Succeeded,
+                output_json: Some(
+                    serde_json::json!({
+                        "resumed": true,
+                        "mode": "duration",
+                        "waited_secs": waited_secs
+                    })
+                    .to_string(),
+                ),
+                error: None,
+                duration_ms: waited_secs.saturating_mul(1000),
+                started_at_ms: 0,
+                retry_count: 0,
+            },
+        };
+
+        let rejected_without_catch = resolved_node.status == NodeStatus::Failed
+            && !current.graph.edges.iter().any(|e| {
+                e.source == suspended_node_id && e.condition_label.as_deref() == Some("error")
+            });
+
+        let Some(resumed) = self
+            .store
+            .claim_resume(tenant_id, execution_id, resolved_node.clone())
+            .await?
+        else {
+            return Err(ExecutionError::NotFound);
+        };
+
+        if let Ok(data) = serde_json::to_string(&resolved_node) {
+            crate::execution_bus::publish(execution_id, "node", data);
+        }
+
+        if rejected_without_catch {
+            let report = ExecutionReport {
+                execution_id: resumed.id.clone(),
+                status: ExecutionStatus::Failed,
+                node_results: node_records_to_reports(&resumed.node_results),
+                suspended: None,
+            };
+            let failed = self.store.complete(tenant_id, execution_id, report).await?;
+            if let Ok(data) = serde_json::to_string(&failed) {
+                crate::execution_bus::publish(execution_id, "update", data);
+            }
+            crate::execution_bus::close(execution_id);
+            crate::http::METRIC_EXEC_FAILED.fetch_add(1, AtomicOrdering::Relaxed);
+            fire_callback_if_set(&failed);
+            fire_failure_alert_if_set(&failed);
+            return Ok(failed);
+        }
+
+        crate::http::METRIC_EXEC_RUNNING.fetch_add(1, AtomicOrdering::Relaxed);
+        self.dispatch_record(&resumed, runtime_graph);
+        Ok(resumed)
+    }
+
+    pub async fn list_due_resumes(
+        &self,
+        now_unix: u64,
+    ) -> Result<Vec<ExecutionRecord>, ExecutionError> {
+        self.store.list_due_resumes(now_unix).await
+    }
+
+    pub async fn get_suspended_by_id(
+        &self,
+        execution_id: &str,
+    ) -> Result<ExecutionRecord, ExecutionError> {
+        self.store.get_suspended_by_id(execution_id).await
     }
 
     pub async fn get(
@@ -505,6 +722,9 @@ impl ExecutionStore for MemoryExecutionStore {
             node_count,
             completed_node_count: 0,
             retried_from: request.retried_from,
+            suspended_node_id: None,
+            suspension_kind: None,
+            resume_at: None,
         };
 
         let mut records = self
@@ -576,7 +796,121 @@ impl ExecutionStore for MemoryExecutionStore {
         record.status = report.status;
         record.node_results = node_results;
         record.finished_at = Some(unix_now());
+        record.suspended_node_id = None;
+        record.suspension_kind = None;
+        record.resume_at = None;
         Ok(record.clone())
+    }
+
+    async fn suspend(
+        &self,
+        tenant_id: &str,
+        execution_id: &str,
+        report: ExecutionReport,
+    ) -> Result<ExecutionRecord, ExecutionError> {
+        let mut records = self
+            .records
+            .write()
+            .map_err(|_| ExecutionError::StoreUnavailable)?;
+        let record = records
+            .get_mut(&key(tenant_id, execution_id))
+            .ok_or(ExecutionError::NotFound)?;
+        if record.status.is_terminal() {
+            return Ok(record.clone());
+        }
+        let node_results = build_node_execution_records(&record.graph, &report);
+        record.status = ExecutionStatus::WaitingApproval;
+        record.completed_node_count = node_results
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    NodeStatus::Succeeded | NodeStatus::Failed | NodeStatus::Skipped
+                )
+            })
+            .count() as u32;
+        record.node_results = node_results;
+        if let Some(susp) = report.suspended {
+            record.suspended_node_id = Some(susp.node_id);
+            record.suspension_kind = Some(encode_suspension_kind(&susp.kind));
+            record.resume_at = susp.resume_at;
+        }
+        Ok(record.clone())
+    }
+
+    async fn claim_resume(
+        &self,
+        tenant_id: &str,
+        execution_id: &str,
+        node_result: NodeExecutionRecord,
+    ) -> Result<Option<ExecutionRecord>, ExecutionError> {
+        let mut records = self
+            .records
+            .write()
+            .map_err(|_| ExecutionError::StoreUnavailable)?;
+        let Some(record) = records.get_mut(&key(tenant_id, execution_id)) else {
+            return Ok(None);
+        };
+        if record.status != ExecutionStatus::WaitingApproval {
+            return Ok(None);
+        }
+        record.status = ExecutionStatus::Running;
+        record.suspended_node_id = None;
+        record.suspension_kind = None;
+        record.resume_at = None;
+        if let Some(pos) = record
+            .node_results
+            .iter()
+            .position(|nr| nr.node_id == node_result.node_id)
+        {
+            record.node_results[pos] = node_result;
+        } else {
+            record.node_results.push(node_result);
+        }
+        record.completed_node_count = record
+            .node_results
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    NodeStatus::Succeeded | NodeStatus::Failed | NodeStatus::Skipped
+                )
+            })
+            .count() as u32;
+        Ok(Some(record.clone()))
+    }
+
+    async fn list_due_resumes(
+        &self,
+        now_unix: u64,
+    ) -> Result<Vec<ExecutionRecord>, ExecutionError> {
+        let records = self
+            .records
+            .read()
+            .map_err(|_| ExecutionError::StoreUnavailable)?;
+        Ok(records
+            .values()
+            .filter(|r| {
+                r.status == ExecutionStatus::WaitingApproval
+                    && r.resume_at.is_some_and(|at| at <= now_unix)
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn get_suspended_by_id(
+        &self,
+        execution_id: &str,
+    ) -> Result<ExecutionRecord, ExecutionError> {
+        let records = self
+            .records
+            .read()
+            .map_err(|_| ExecutionError::StoreUnavailable)?;
+        records
+            .values()
+            .find(|r| r.id == execution_id && r.status == ExecutionStatus::WaitingApproval)
+            .cloned()
+            .ok_or(ExecutionError::NotFound)
     }
 
     async fn fail(
@@ -622,6 +956,9 @@ impl ExecutionStore for MemoryExecutionStore {
         if record.status.can_transition_to(&ExecutionStatus::Cancelled) {
             record.status = ExecutionStatus::Cancelled;
             record.finished_at = Some(unix_now());
+            record.suspended_node_id = None;
+            record.suspension_kind = None;
+            record.resume_at = None;
         }
         Ok(())
     }
@@ -853,6 +1190,58 @@ impl ExecutionStore for PlatformExecutionStore {
         }
     }
 
+    async fn suspend(
+        &self,
+        tenant_id: &str,
+        execution_id: &str,
+        report: ExecutionReport,
+    ) -> Result<ExecutionRecord, ExecutionError> {
+        match self {
+            Self::Memory(store) => store.suspend(tenant_id, execution_id, report).await,
+            Self::Postgres(store) => store.suspend(tenant_id, execution_id, report).await,
+        }
+    }
+
+    async fn claim_resume(
+        &self,
+        tenant_id: &str,
+        execution_id: &str,
+        node_result: NodeExecutionRecord,
+    ) -> Result<Option<ExecutionRecord>, ExecutionError> {
+        match self {
+            Self::Memory(store) => {
+                store
+                    .claim_resume(tenant_id, execution_id, node_result)
+                    .await
+            }
+            Self::Postgres(store) => {
+                store
+                    .claim_resume(tenant_id, execution_id, node_result)
+                    .await
+            }
+        }
+    }
+
+    async fn list_due_resumes(
+        &self,
+        now_unix: u64,
+    ) -> Result<Vec<ExecutionRecord>, ExecutionError> {
+        match self {
+            Self::Memory(store) => store.list_due_resumes(now_unix).await,
+            Self::Postgres(store) => store.list_due_resumes(now_unix).await,
+        }
+    }
+
+    async fn get_suspended_by_id(
+        &self,
+        execution_id: &str,
+    ) -> Result<ExecutionRecord, ExecutionError> {
+        match self {
+            Self::Memory(store) => store.get_suspended_by_id(execution_id).await,
+            Self::Postgres(store) => store.get_suspended_by_id(execution_id).await,
+        }
+    }
+
     async fn fail(
         &self,
         tenant_id: &str,
@@ -993,6 +1382,7 @@ impl ExecutorClient for NoopExecutorClient {
 pub struct InlineExecutorClient<S> {
     store: S,
     approval_gate: std::sync::Arc<ApprovalGate>,
+    durable_suspension: bool,
     token_usage_store: Option<std::sync::Arc<crate::token_usage::PlatformTokenUsageStore>>,
     meter: Option<std::sync::Arc<crate::billing::StripeMeter>>,
 }
@@ -1005,9 +1395,15 @@ where
         Self {
             store,
             approval_gate,
+            durable_suspension: true,
             token_usage_store: None,
             meter: None,
         }
+    }
+
+    pub fn with_durable_suspension(mut self, enabled: bool) -> Self {
+        self.durable_suspension = enabled;
+        self
     }
 
     pub fn with_token_usage(
@@ -1097,7 +1493,18 @@ where
         let gate = std::sync::Arc::clone(&self.approval_gate);
         let ai_url = std::env::var("AI_RUNTIME_BASE_URL").ok();
         let node_executor = trigix_executor::executor::DispatchingNodeExecutor::new(ai_url)
-            .with_approval_gate(gate);
+            .with_approval_gate(gate)
+            .with_durable_suspension(self.durable_suspension);
+
+        // Reload persisted node checkpoints so resumed/reclaimed runs never
+        // re-execute already-succeeded nodes.
+        let persisted_nodes = self
+            .store
+            .get(&record.tenant_id, &record.id)
+            .await
+            .map(|r| r.node_results)
+            .unwrap_or_else(|_| record.node_results.clone());
+        let prior_results = node_records_to_reports(&persisted_nodes);
 
         let nodes_by_id: HashMap<String, String> = record
             .graph
@@ -1128,7 +1535,7 @@ where
                     Some(record.tenant_id.clone()),
                     execution_core::TOKEN_SINK.scope(
                         Some(token_sink),
-                        run_workflow_with_progress_for_tenant(
+                        run_workflow_from_checkpoint(
                             record.tenant_id.clone(),
                             record.id.clone(),
                             &record.graph,
@@ -1136,6 +1543,8 @@ where
                             &node_executor,
                             &progress,
                             record.dry_run,
+                            &prior_results,
+                            CheckpointMode::ResumeSuspended,
                         ),
                     ),
                 ),
@@ -1152,6 +1561,23 @@ where
                 }
             }
             crate::execution_bus::close(&record.id);
+            let _ = crate::http::METRIC_EXEC_RUNNING.try_update(
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+                |value| Some(value.saturating_sub(1)),
+            );
+            return Ok(());
+        }
+
+        if report.status == ExecutionStatus::WaitingApproval {
+            let suspended = self
+                .store
+                .suspend(&record.tenant_id, &record.id, report)
+                .await?;
+            if let Ok(data) = serde_json::to_string(&suspended) {
+                crate::execution_bus::publish(&record.id, "update", data);
+            }
+            // Worker is released while the execution rests durably in the store.
             let _ = crate::http::METRIC_EXEC_RUNNING.try_update(
                 AtomicOrdering::Relaxed,
                 AtomicOrdering::Relaxed,
@@ -1394,12 +1820,21 @@ where
         let cancel_guard = crate::cancellation::register(&record.tenant_id, &record.id);
         let cancel_token = cancel_guard.token();
 
+        let persisted_nodes = self
+            .store
+            .get(&record.tenant_id, &record.id)
+            .await
+            .map(|r| r.node_results)
+            .unwrap_or_else(|_| record.node_results.clone());
+
         let request = RemoteRunExecutionRequest {
             tenant_id: record.tenant_id.clone(),
             execution_id: record.id.clone(),
             graph: record.graph.clone(),
             input_json: record.input_json.clone(),
             dry_run: record.dry_run,
+            prior_results: node_records_to_reports(&persisted_nodes),
+            durable_suspension: true,
         };
 
         // Prefer the streaming endpoint so a separate/queue-mode run drives the
@@ -1412,6 +1847,16 @@ where
         };
         match stream_outcome {
             RemoteStreamOutcome::Completed(report) => {
+                if report.status == ExecutionStatus::WaitingApproval {
+                    let suspended = self
+                        .store
+                        .suspend(&record.tenant_id, &record.id, report)
+                        .await?;
+                    if let Ok(data) = serde_json::to_string(&suspended) {
+                        crate::execution_bus::publish(&record.id, "update", data);
+                    }
+                    return Ok(());
+                }
                 let completed = self
                     .store
                     .complete(&record.tenant_id, &record.id, report)
@@ -1468,6 +1913,17 @@ where
             .json::<ExecutionReport>()
             .await
             .map_err(|_| ExecutionError::ExecutorUnavailable)?;
+
+        if report.status == ExecutionStatus::WaitingApproval {
+            let suspended = self
+                .store
+                .suspend(&record.tenant_id, &record.id, report)
+                .await?;
+            if let Ok(data) = serde_json::to_string(&suspended) {
+                crate::execution_bus::publish(&record.id, "update", data);
+            }
+            return Ok(());
+        }
 
         let completed = self
             .store
@@ -1629,6 +2085,8 @@ struct RemoteRunExecutionRequest {
     graph: WorkflowGraph,
     input_json: String,
     dry_run: bool,
+    prior_results: Vec<NodeReport>,
+    durable_suspension: bool,
 }
 
 #[derive(Clone)]
@@ -1699,6 +2157,9 @@ impl ExecutionStore for PostgresExecutionStore {
             node_count: node_count as u32,
             completed_node_count: 0,
             retried_from: request.retried_from,
+            suspended_node_id: None,
+            suspension_kind: None,
+            resume_at: None,
         })
     }
 
@@ -1711,7 +2172,8 @@ impl ExecutionStore for PostgresExecutionStore {
             r#"
             SELECT id, tenant_id, workflow_id, workflow_version_id,
                    status, input_json, graph_json, started_at, finished_at, output_json, callback_url, trigger_type, dry_run, note, starred,
-                   node_count, completed_node_count, retried_from
+                   node_count, completed_node_count, retried_from,
+                   suspended_node_id, suspension_kind, resume_at
             FROM af_executions
             WHERE tenant_id = $1 AND id = $2
             "#,
@@ -1775,7 +2237,8 @@ impl ExecutionStore for PostgresExecutionStore {
                     FOR UPDATE
                 ), transitioned AS (
                     UPDATE af_executions AS execution
-                    SET status = $3, finished_at = $4, output_json = $5
+                    SET status = $3, finished_at = $4, output_json = $5,
+                        suspended_node_id = NULL, suspension_kind = NULL, resume_at = NULL
                     FROM previous
                     WHERE execution.tenant_id = previous.tenant_id
                       AND execution.id = previous.id
@@ -1839,6 +2302,182 @@ impl ExecutionStore for PostgresExecutionStore {
         self.get(tenant_id, execution_id).await
     }
 
+    async fn suspend(
+        &self,
+        tenant_id: &str,
+        execution_id: &str,
+        report: ExecutionReport,
+    ) -> Result<ExecutionRecord, ExecutionError> {
+        let record = self.get(tenant_id, execution_id).await?;
+        if record.status.is_terminal() {
+            return Ok(record);
+        }
+        let node_results = build_node_execution_records(&record.graph, &report);
+        let now = unix_now() as i64;
+        let suspended_node_id = report.suspended.as_ref().map(|s| s.node_id.clone());
+        let suspension_kind = report
+            .suspended
+            .as_ref()
+            .map(|s| encode_suspension_kind(&s.kind));
+        let resume_at = report
+            .suspended
+            .as_ref()
+            .and_then(|s| s.resume_at)
+            .map(|t| t as i64);
+
+        let transition = sqlx::query(
+            r#"WITH previous AS (
+                    SELECT tenant_id, id, status
+                    FROM af_executions
+                    WHERE tenant_id = $1 AND id = $2
+                      AND status IN ('running', 'waiting_approval')
+                    FOR UPDATE
+                ), transitioned AS (
+                    UPDATE af_executions AS execution
+                    SET status = 'waiting_approval',
+                        suspended_node_id = $3,
+                        suspension_kind = $4,
+                        resume_at = $5
+                    FROM previous
+                    WHERE execution.tenant_id = previous.tenant_id
+                      AND execution.id = previous.id
+                      AND execution.status = previous.status
+                    RETURNING execution.tenant_id, execution.id, previous.status AS from_status
+                )
+                INSERT INTO af_execution_state_transitions
+                    (id, tenant_id, execution_id, from_status, to_status, reason, created_at)
+                SELECT $6, tenant_id, id, from_status, 'waiting_approval', 'durably suspended', $7
+                FROM transitioned"#,
+        )
+        .bind(tenant_id)
+        .bind(execution_id)
+        .bind(&suspended_node_id)
+        .bind(&suspension_kind)
+        .bind(resume_at)
+        .bind(next_id())
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| ExecutionError::StoreUnavailable)?;
+
+        if transition.rows_affected() == 0 {
+            return self.get(tenant_id, execution_id).await;
+        }
+
+        for node in node_results {
+            self.append_node_result(tenant_id, execution_id, node)
+                .await?;
+        }
+
+        self.get(tenant_id, execution_id).await
+    }
+
+    async fn claim_resume(
+        &self,
+        tenant_id: &str,
+        execution_id: &str,
+        node_result: NodeExecutionRecord,
+    ) -> Result<Option<ExecutionRecord>, ExecutionError> {
+        let now = unix_now() as i64;
+        let transition = sqlx::query(
+            r#"WITH previous AS (
+                    SELECT tenant_id, id, status
+                    FROM af_executions
+                    WHERE tenant_id = $1 AND id = $2
+                      AND status = 'waiting_approval'
+                    FOR UPDATE
+                ), transitioned AS (
+                    UPDATE af_executions AS execution
+                    SET status = 'running',
+                        suspended_node_id = NULL,
+                        suspension_kind = NULL,
+                        resume_at = NULL
+                    FROM previous
+                    WHERE execution.tenant_id = previous.tenant_id
+                      AND execution.id = previous.id
+                      AND execution.status = previous.status
+                    RETURNING execution.tenant_id, execution.id, previous.status AS from_status
+                )
+                INSERT INTO af_execution_state_transitions
+                    (id, tenant_id, execution_id, from_status, to_status, reason, created_at)
+                SELECT $3, tenant_id, id, from_status, 'running', 'resumed from checkpoint', $4
+                FROM transitioned"#,
+        )
+        .bind(tenant_id)
+        .bind(execution_id)
+        .bind(next_id())
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| ExecutionError::StoreUnavailable)?;
+
+        if transition.rows_affected() == 0 {
+            return Ok(None);
+        }
+
+        self.append_node_result(tenant_id, execution_id, node_result)
+            .await?;
+        Ok(Some(self.get(tenant_id, execution_id).await?))
+    }
+
+    async fn list_due_resumes(
+        &self,
+        now_unix: u64,
+    ) -> Result<Vec<ExecutionRecord>, ExecutionError> {
+        let rows = sqlx::query_as::<_, PostgresExecutionRow>(
+            r#"
+            SELECT id, tenant_id, workflow_id, workflow_version_id,
+                   status, input_json, graph_json, started_at, finished_at, output_json, callback_url, trigger_type, dry_run, note, starred,
+                   node_count, completed_node_count, retried_from,
+                   suspended_node_id, suspension_kind, resume_at
+            FROM af_executions
+            WHERE status = 'waiting_approval'
+              AND resume_at IS NOT NULL
+              AND resume_at <= $1
+            ORDER BY resume_at ASC
+            LIMIT 100
+            "#,
+        )
+        .bind(now_unix as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| ExecutionError::StoreUnavailable)?;
+
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut rec = row.try_into_record()?;
+            rec.node_results = self.list_node_results(&rec.tenant_id, &rec.id).await?;
+            records.push(rec);
+        }
+        Ok(records)
+    }
+
+    async fn get_suspended_by_id(
+        &self,
+        execution_id: &str,
+    ) -> Result<ExecutionRecord, ExecutionError> {
+        let row = sqlx::query_as::<_, PostgresExecutionRow>(
+            r#"
+            SELECT id, tenant_id, workflow_id, workflow_version_id,
+                   status, input_json, graph_json, started_at, finished_at, output_json, callback_url, trigger_type, dry_run, note, starred,
+                   node_count, completed_node_count, retried_from,
+                   suspended_node_id, suspension_kind, resume_at
+            FROM af_executions
+            WHERE id = $1 AND status = 'waiting_approval'
+            LIMIT 1
+            "#,
+        )
+        .bind(execution_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| ExecutionError::StoreUnavailable)?
+        .ok_or(ExecutionError::NotFound)?;
+
+        let mut rec = row.try_into_record()?;
+        rec.node_results = self.list_node_results(&rec.tenant_id, &rec.id).await?;
+        Ok(rec)
+    }
+
     async fn fail(
         &self,
         tenant_id: &str,
@@ -1854,7 +2493,8 @@ impl ExecutionStore for PostgresExecutionStore {
                     FOR UPDATE
                 ), transitioned AS (
                     UPDATE af_executions AS execution
-                    SET status = 'failed', finished_at = $3
+                    SET status = 'failed', finished_at = $3,
+                        suspended_node_id = NULL, suspension_kind = NULL, resume_at = NULL
                     FROM previous
                     WHERE execution.tenant_id = previous.tenant_id
                       AND execution.id = previous.id
@@ -1887,7 +2527,8 @@ impl ExecutionStore for PostgresExecutionStore {
                 FOR UPDATE
             ), transitioned AS (
                 UPDATE af_executions AS execution
-                SET status = 'cancelled', finished_at = $3
+                SET status = 'cancelled', finished_at = $3,
+                    suspended_node_id = NULL, suspension_kind = NULL, resume_at = NULL
                 FROM previous
                 WHERE execution.tenant_id = previous.tenant_id
                   AND execution.id = previous.id
@@ -2166,6 +2807,12 @@ struct PostgresExecutionRow {
     completed_node_count: i32,
     #[sqlx(default)]
     retried_from: Option<String>,
+    #[sqlx(default)]
+    suspended_node_id: Option<String>,
+    #[sqlx(default)]
+    suspension_kind: Option<String>,
+    #[sqlx(default)]
+    resume_at: Option<i64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -2241,8 +2888,48 @@ impl PostgresExecutionRow {
             node_count: self.node_count as u32,
             completed_node_count: self.completed_node_count as u32,
             retried_from: self.retried_from,
+            suspended_node_id: self.suspended_node_id,
+            suspension_kind: self.suspension_kind,
+            resume_at: self.resume_at.map(|t| t as u64),
         })
     }
+}
+
+fn encode_suspension_kind(kind: &SuspensionKind) -> String {
+    match kind {
+        SuspensionKind::Approval => "approval".to_string(),
+        SuspensionKind::WaitResume => "wait_resume".to_string(),
+        SuspensionKind::WaitDuration { waited_secs } => format!("wait_duration:{waited_secs}"),
+    }
+}
+
+fn decode_suspension_kind(raw: &str) -> Option<SuspensionKind> {
+    if raw == "approval" {
+        Some(SuspensionKind::Approval)
+    } else if raw == "wait_resume" {
+        Some(SuspensionKind::WaitResume)
+    } else if let Some(secs) = raw.strip_prefix("wait_duration:") {
+        secs.parse::<u64>()
+            .ok()
+            .map(|waited_secs| SuspensionKind::WaitDuration { waited_secs })
+    } else {
+        None
+    }
+}
+
+fn node_records_to_reports(records: &[NodeExecutionRecord]) -> Vec<NodeReport> {
+    records
+        .iter()
+        .map(|nr| NodeReport {
+            node_id: nr.node_id.clone(),
+            status: nr.status.clone(),
+            output_json: nr.output_json.clone(),
+            error: nr.error.clone(),
+            duration_ms: nr.duration_ms,
+            started_at_ms: nr.started_at_ms,
+            retry_count: nr.retry_count,
+        })
+        .collect()
 }
 
 #[derive(sqlx::FromRow)]
@@ -3213,6 +3900,7 @@ mod tests {
                     execution_id: record.id.clone(),
                     status: ExecutionStatus::Succeeded,
                     node_results: vec![],
+                    suspended: None,
                 },
             )
             .await
@@ -3421,7 +4109,8 @@ mod tests {
     async fn cancel_releases_approval_gate_and_publishes_terminal_bus_event() {
         let store = MemoryExecutionStore::default();
         let gate = std::sync::Arc::new(ApprovalGate::default());
-        let executor = InlineExecutorClient::new(store.clone(), std::sync::Arc::clone(&gate));
+        let executor = InlineExecutorClient::new(store.clone(), std::sync::Arc::clone(&gate))
+            .with_durable_suspension(false);
         let service = ExecutionService::new(store, executor);
 
         let mut req = valid_request();
