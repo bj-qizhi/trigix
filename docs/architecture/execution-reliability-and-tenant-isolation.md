@@ -29,6 +29,24 @@ implementation owns the production Node handlers, while runtime policy remains
 separate metadata. Retry, timeout, caching, Approval, Wait, and dry-run wrap the
 registry rather than being duplicated in individual integrations.
 
+`execution_core` schedules workflow DAGs using a dynamic in-degree ready queue
+backed by `FuturesUnordered` rather than level-synchronized `join_all` barriers.
+Each downstream Node is dispatched immediately once its own incoming
+dependencies resolve (eliminating head-of-line blocking across independent
+branches), unreachable branches cascade `Skipped` immediately, and an uncaught
+Node failure drops remaining in-flight sibling futures fail-fast.
+
+Streaming Agent (`/v1/nodes/agent/stream`) and RAG generate
+(`/v1/rag/generate/stream`) calls only fall back to the buffered endpoint when
+an older AI Runtime reports the streaming route unsupported (`404`/`405`/`501`).
+Once a streaming request has been accepted, mid-stream errors or truncation fail
+directly instead of re-invoking the buffered endpoint, preventing duplicate
+execution of non-idempotent Agent tools. In the AI Runtime Agent loop,
+malformed OpenAI-compatible tool argument JSON returns a validation error to the
+model rather than executing the tool with `{}` and `max_iterations` exhaustion
+emits structured `_agent_stop_reason: "max_iterations"` and
+`_agent_truncated: true` metadata.
+
 Operators should set the reclaim threshold above the expected maximum healthy
 Execution duration. Long-running Approval and Wait Nodes require particular
 care because process-local suspension cannot survive a process restart yet.

@@ -7,9 +7,11 @@
 //! driver loop) so both `executor` and `platform-rs` depend on the abstraction
 //! rather than reaching into the executor's internals.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::pin::Pin;
 use std::time::Instant;
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 pub use tokio_util::sync::CancellationToken;
 use tracing::{info, info_span, Instrument};
@@ -264,22 +266,39 @@ pub async fn run_workflow_with_progress_for_tenant(
     let execution_id = execution_id.into();
     let exec_start = Instant::now();
     info!(tenant_id = %tenant_id, execution_id = %execution_id, dry_run, node_count = graph.nodes.len(), "workflow started");
-    let levels = graph
+    // Validate graph structure and acyclicity up front using the shared validator.
+    graph
         .topological_levels()
         .map_err(RuntimeError::InvalidGraph)?;
     let nodes_by_id: HashMap<&str, &Node> =
         graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
     // incoming[node_id] = [(source_id, condition_label)]
+    // outgoing[node_id] = [target_id]
+    // remaining_deps[node_id] = number of unresolved incoming edges
     let mut incoming: HashMap<&str, Vec<(&str, Option<&str>)>> = HashMap::new();
+    let mut outgoing: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut remaining_deps: HashMap<&str, usize> = HashMap::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
         incoming.entry(node.id.as_str()).or_default();
+        outgoing.entry(node.id.as_str()).or_default();
+        remaining_deps.insert(node.id.as_str(), 0);
     }
     for edge in &graph.edges {
         incoming
             .entry(edge.target.as_str())
             .or_default()
             .push((edge.source.as_str(), edge.condition_label.as_deref()));
+        outgoing
+            .entry(edge.source.as_str())
+            .or_default()
+            .push(edge.target.as_str());
+        if let Some(deg) = remaining_deps.get_mut(edge.target.as_str()) {
+            *deg += 1;
+        }
+    }
+    for targets in outgoing.values_mut() {
+        targets.sort_unstable();
     }
 
     let mut context = ExecutionContext {
@@ -294,33 +313,44 @@ pub async fn run_workflow_with_progress_for_tenant(
     let mut skipped: HashSet<String> = HashSet::new();
     let mut failed_nodes: HashSet<String> = HashSet::new();
     let mut condition_results: HashMap<String, bool> = HashMap::new();
-
     let cancel_token = current_cancel_token();
 
-    'levels: for level in &levels {
-        if cancel_token
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-        {
-            info!(execution_id = %execution_id, status = "cancelled", "workflow cancelled before level");
-            return Ok(ExecutionReport {
-                execution_id,
-                status: ExecutionStatus::Cancelled,
-                node_results,
-            });
-        }
+    // Seed the dynamic ready queue with all zero-in-degree nodes in deterministic order.
+    let mut roots: Vec<&str> = remaining_deps
+        .iter()
+        .filter_map(|(id, &deg)| (deg == 0).then_some(*id))
+        .collect();
+    roots.sort_unstable();
+    let mut ready_queue: VecDeque<&str> = roots.into_iter().collect();
 
-        // Determine which nodes in this level should run vs skip.
-        let mut to_run: Vec<(String, Node)> = Vec::new();
+    type NodeFuture<'a> = Pin<
+        Box<
+            dyn std::future::Future<Output = (Node, u64, Instant, NodeExecutionResult)> + Send + 'a,
+        >,
+    >;
+    let mut in_flight: FuturesUnordered<NodeFuture<'_>> = FuturesUnordered::new();
 
-        for node_id in level {
+    loop {
+        // Drain every node whose dependencies have all resolved: either cascade
+        // skips immediately or spawn its future onto the ready pool right away.
+        while let Some(node_id) = ready_queue.pop_front() {
+            if cancel_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                drop(in_flight);
+                info!(execution_id = %execution_id, status = "cancelled", "workflow cancelled before scheduling node");
+                return Ok(ExecutionReport {
+                    execution_id,
+                    status: ExecutionStatus::Cancelled,
+                    node_results,
+                });
+            }
+
             let node = nodes_by_id
-                .get(node_id.as_str())
-                .ok_or_else(|| RuntimeError::MissingNode(node_id.clone()))?;
-            let edges_in = incoming
-                .get(node_id.as_str())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+                .get(node_id)
+                .ok_or_else(|| RuntimeError::MissingNode(node_id.to_string()))?;
+            let edges_in = incoming.get(node_id).map(Vec::as_slice).unwrap_or(&[]);
 
             let should_skip = !edges_in.is_empty()
                 && edges_in.iter().all(|(src, label)| {
@@ -341,9 +371,9 @@ pub async fn run_workflow_with_progress_for_tenant(
                 });
 
             if should_skip {
-                skipped.insert(node_id.clone());
+                skipped.insert(node_id.to_string());
                 let report = NodeReport {
-                    node_id: node_id.clone(),
+                    node_id: node_id.to_string(),
                     status: NodeStatus::Skipped,
                     output_json: None,
                     error: None,
@@ -353,6 +383,15 @@ pub async fn run_workflow_with_progress_for_tenant(
                 };
                 progress.on_node_complete(&report);
                 node_results.push(report);
+
+                for &target in outgoing.get(node_id).into_iter().flatten() {
+                    if let Some(deg) = remaining_deps.get_mut(target) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready_queue.push_back(target);
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -374,140 +413,131 @@ pub async fn run_workflow_with_progress_for_tenant(
                 (*node).clone()
             };
 
-            to_run.push((node_id.clone(), effective_node));
-        }
-
-        if to_run.is_empty() {
-            continue 'levels;
-        }
-
-        // Execute all nodes in this level concurrently.
-        let futs: Vec<_> = to_run
-            .iter()
-            .map(|(node_id, node)| {
-                let started_at_ms = exec_start.elapsed().as_millis() as u64;
-                let start = Instant::now();
-                let span = info_span!("node_execute", execution_id = %context.execution_id, node_id = %node_id, node_type = ?node.node_type);
-                let fut = executor.execute(node, &context).instrument(span);
-                (started_at_ms, start, fut)
-            })
-            .collect();
-
-        // Poll all futures concurrently using futures::future::join_all,
-        // racing against the cooperative cancellation token when installed so
-        // in-flight node futures are dropped immediately on cancel.
-        let level_results: Vec<(u64, Instant, NodeExecutionResult)> = {
-            use futures::future::join_all;
-            let starts: Vec<(u64, Instant)> = futs.iter().map(|(ms, s, _)| (*ms, *s)).collect();
-            let futures_only: Vec<_> = futs.into_iter().map(|(_, _, f)| f).collect();
-            let results = if let Some(token) = &cancel_token {
-                tokio::select! {
-                    biased;
-                    _ = token.cancelled() => {
-                        info!(execution_id = %execution_id, status = "cancelled", "workflow cancelled mid-level");
-                        return Ok(ExecutionReport {
-                            execution_id,
-                            status: ExecutionStatus::Cancelled,
-                            node_results,
-                        });
-                    }
-                    results = join_all(futures_only) => results,
-                }
-            } else {
-                join_all(futures_only).await
-            };
-            starts
-                .into_iter()
-                .zip(results)
-                .map(|((ms, s), r)| (ms, s, r))
-                .collect()
-        };
-
-        // Process results and check for early-exit conditions.
-        for ((node_id, node), (started_at_ms, start, mut result)) in
-            to_run.iter().zip(level_results)
-        {
-            let duration_ms = start.elapsed().as_millis() as u64;
-            info!(execution_id = %context.execution_id, node_id = %node_id, status = ?result.status, duration_ms, "node complete");
-
-            if result.status == NodeStatus::Succeeded {
-                if let Some(output) = &result.output_json {
-                    if node.node_type == NodeType::Condition {
-                        match serde_json::from_str::<serde_json::Value>(output)
-                            .ok()
-                            .and_then(|v| v.get("result").and_then(|r| r.as_bool()))
-                        {
-                            Some(b) => {
-                                condition_results.insert(node_id.clone(), b);
-                                context.node_outputs.insert(node_id.clone(), output.clone());
-                            }
-                            // No boolean `result` → both true/false branches would
-                            // skip silently and the rest of the flow would vanish
-                            // with no error. Fail loudly instead.
-                            None => {
-                                result.status = NodeStatus::Failed;
-                                result.error = Some(
-                                    "Condition node did not produce a boolean `result` field"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                    } else {
-                        context.node_outputs.insert(node_id.clone(), output.clone());
-                    }
-                } else if node.node_type == NodeType::Condition {
-                    result.status = NodeStatus::Failed;
-                    result.error = Some("Condition node produced no output".to_string());
-                }
-            }
-
-            let node_report = NodeReport {
-                node_id: node_id.clone(),
-                status: result.status.clone(),
-                output_json: result.output_json.clone(),
-                error: result.error.clone(),
-                duration_ms,
-                started_at_ms,
-                retry_count: result.retry_count,
-            };
-            progress.on_node_complete(&node_report);
-            node_results.push(node_report);
-
-            if result.status == NodeStatus::Failed {
-                let error_msg = result.error.as_deref().unwrap_or("unknown error");
-                context.node_outputs.insert(
-                    node_id.clone(),
-                    serde_json::json!({ "error": error_msg, "failed": true }).to_string(),
+            let started_at_ms = exec_start.elapsed().as_millis() as u64;
+            let start = Instant::now();
+            // Snapshot context: all upstream dependencies of `effective_node`
+            // are already complete, so `owned_ctx.node_outputs` contains every
+            // ancestor output while allowing sibling branches to keep running.
+            let owned_ctx = context.clone();
+            in_flight.push(Box::pin(async move {
+                let span = info_span!(
+                    "node_execute",
+                    execution_id = %owned_ctx.execution_id,
+                    node_id = %effective_node.id,
+                    node_type = ?effective_node.node_type
                 );
-                failed_nodes.insert(node_id.clone());
+                let result = executor
+                    .execute(&effective_node, &owned_ctx)
+                    .instrument(span)
+                    .await;
+                (effective_node, started_at_ms, start, result)
+            }));
+        }
 
-                let has_error_route = graph
-                    .edges
-                    .iter()
-                    .any(|e| e.source == *node_id && e.condition_label.as_deref() == Some("error"));
-                if !has_error_route {
-                    // Fill remaining nodes in this level as skipped then bail.
-                    for (remaining_id, _) in to_run
-                        .iter()
-                        .skip(to_run.iter().position(|(id, _)| id == node_id).unwrap_or(0) + 1)
-                    {
-                        let skipped_report = NodeReport {
-                            node_id: remaining_id.clone(),
-                            status: NodeStatus::Skipped,
-                            output_json: None,
-                            error: None,
-                            duration_ms: 0,
-                            started_at_ms: 0,
-                            retry_count: 0,
-                        };
-                        progress.on_node_complete(&skipped_report);
-                        node_results.push(skipped_report);
-                    }
+        if in_flight.is_empty() {
+            break;
+        }
+
+        // Wait for the next in-flight node to complete, racing against
+        // cooperative cancellation so in-flight futures drop immediately.
+        let next_completed = if let Some(token) = &cancel_token {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    drop(in_flight);
+                    info!(execution_id = %execution_id, status = "cancelled", "workflow cancelled while nodes in flight");
                     return Ok(ExecutionReport {
                         execution_id,
-                        status: ExecutionStatus::Failed,
+                        status: ExecutionStatus::Cancelled,
                         node_results,
                     });
+                }
+                completed = in_flight.next() => completed,
+            }
+        } else {
+            in_flight.next().await
+        };
+
+        let Some((node, started_at_ms, start, mut result)) = next_completed else {
+            break;
+        };
+        let node_id = node.id.clone();
+        let duration_ms = start.elapsed().as_millis() as u64;
+        info!(execution_id = %context.execution_id, node_id = %node_id, status = ?result.status, duration_ms, "node complete");
+
+        if result.status == NodeStatus::Succeeded {
+            if let Some(output) = &result.output_json {
+                if node.node_type == NodeType::Condition {
+                    match serde_json::from_str::<serde_json::Value>(output)
+                        .ok()
+                        .and_then(|v| v.get("result").and_then(|r| r.as_bool()))
+                    {
+                        Some(b) => {
+                            condition_results.insert(node_id.clone(), b);
+                            context.node_outputs.insert(node_id.clone(), output.clone());
+                        }
+                        // No boolean `result` → both true/false branches would
+                        // skip silently and the rest of the flow would vanish
+                        // with no error. Fail loudly instead.
+                        None => {
+                            result.status = NodeStatus::Failed;
+                            result.error = Some(
+                                "Condition node did not produce a boolean `result` field"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                } else {
+                    context.node_outputs.insert(node_id.clone(), output.clone());
+                }
+            } else if node.node_type == NodeType::Condition {
+                result.status = NodeStatus::Failed;
+                result.error = Some("Condition node produced no output".to_string());
+            }
+        }
+
+        let node_report = NodeReport {
+            node_id: node_id.clone(),
+            status: result.status.clone(),
+            output_json: result.output_json.clone(),
+            error: result.error.clone(),
+            duration_ms,
+            started_at_ms,
+            retry_count: result.retry_count,
+        };
+        progress.on_node_complete(&node_report);
+        node_results.push(node_report);
+
+        if result.status == NodeStatus::Failed {
+            let error_msg = result.error.as_deref().unwrap_or("unknown error");
+            context.node_outputs.insert(
+                node_id.clone(),
+                serde_json::json!({ "error": error_msg, "failed": true }).to_string(),
+            );
+            failed_nodes.insert(node_id.clone());
+
+            let has_error_route = graph
+                .edges
+                .iter()
+                .any(|e| e.source == node_id && e.condition_label.as_deref() == Some("error"));
+            if !has_error_route {
+                // Fail fast: drop all remaining in-flight sibling futures so
+                // slow branches don't stall failure reporting.
+                drop(in_flight);
+                return Ok(ExecutionReport {
+                    execution_id,
+                    status: ExecutionStatus::Failed,
+                    node_results,
+                });
+            }
+        }
+
+        // Unlock downstream nodes whose final incoming dependency just resolved.
+        for &target in outgoing.get(node_id.as_str()).into_iter().flatten() {
+            if let Some(deg) = remaining_deps.get_mut(target) {
+                *deg = deg.saturating_sub(1);
+                if *deg == 0 {
+                    ready_queue.push_back(target);
                 }
             }
         }
@@ -1198,5 +1228,234 @@ mod tests {
         assert_eq!(report.status, ExecutionStatus::Cancelled);
         assert!(executor.executed_nodes.lock().unwrap().is_empty());
         assert!(report.node_results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dynamic_ready_queue_advances_fast_branch_without_waiting_for_slow_sibling() {
+        use std::sync::Arc;
+
+        // Branch A (`slow_a`) blocks on a Notify that is ONLY fired by `fast_b2`
+        // (depth 2 on Branch B). A level-synchronized `join_all` scheduler would
+        // deadlock because `fast_b2` couldn't start until `slow_a` finished.
+        struct CoordinatedExecutor {
+            release_slow_a: Arc<tokio::sync::Notify>,
+            order: Mutex<Vec<String>>,
+        }
+
+        impl NodeExecutor for CoordinatedExecutor {
+            fn execute<'a>(
+                &'a self,
+                node: &'a Node,
+                context: &'a ExecutionContext,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = NodeExecutionResult> + Send + 'a>>
+            {
+                let id = node.id.clone();
+                let release = Arc::clone(&self.release_slow_a);
+                let has_b1_output = context.node_outputs.contains_key("fast_b1");
+                Box::pin(async move {
+                    match id.as_str() {
+                        "slow_a" => {
+                            release.notified().await;
+                        }
+                        "fast_b2" => {
+                            assert!(
+                                has_b1_output,
+                                "fast_b2 must observe upstream fast_b1 output"
+                            );
+                            release.notify_one();
+                        }
+                        _ => {}
+                    }
+                    self.order.lock().unwrap().push(id.clone());
+                    NodeExecutionResult::succeeded(format!(r#"{{"node":"{id}"}}"#))
+                })
+            }
+        }
+
+        let graph = WorkflowGraph {
+            workflow_version_id: "v1".to_string(),
+            nodes: vec![
+                Node {
+                    id: "trigger".to_string(),
+                    node_type: NodeType::Trigger,
+                    config: None,
+                },
+                Node {
+                    id: "slow_a".to_string(),
+                    node_type: NodeType::Http,
+                    config: None,
+                },
+                Node {
+                    id: "fast_b1".to_string(),
+                    node_type: NodeType::Transform,
+                    config: None,
+                },
+                Node {
+                    id: "fast_b2".to_string(),
+                    node_type: NodeType::Transform,
+                    config: None,
+                },
+                Node {
+                    id: "join".to_string(),
+                    node_type: NodeType::FanIn,
+                    config: None,
+                },
+            ],
+            edges: vec![
+                Edge {
+                    source: "trigger".to_string(),
+                    target: "slow_a".to_string(),
+                    condition_label: None,
+                },
+                Edge {
+                    source: "trigger".to_string(),
+                    target: "fast_b1".to_string(),
+                    condition_label: None,
+                },
+                Edge {
+                    source: "fast_b1".to_string(),
+                    target: "fast_b2".to_string(),
+                    condition_label: None,
+                },
+                Edge {
+                    source: "slow_a".to_string(),
+                    target: "join".to_string(),
+                    condition_label: None,
+                },
+                Edge {
+                    source: "fast_b2".to_string(),
+                    target: "join".to_string(),
+                    condition_label: None,
+                },
+            ],
+            input_schema: vec![],
+            output_schema: vec![],
+        };
+
+        let executor = CoordinatedExecutor {
+            release_slow_a: Arc::new(tokio::sync::Notify::new()),
+            order: Mutex::new(Vec::new()),
+        };
+
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_workflow("exec-dyn-1", &graph, "{}", &executor, false),
+        )
+        .await
+        .expect("dynamic ready queue must not deadlock on slow sibling")
+        .expect("workflow report");
+
+        assert_eq!(report.status, ExecutionStatus::Succeeded);
+        let order = executor.order.lock().unwrap();
+        let b2_pos = order.iter().position(|n| n == "fast_b2").unwrap();
+        let slow_pos = order.iter().position(|n| n == "slow_a").unwrap();
+        let join_pos = order.iter().position(|n| n == "join").unwrap();
+        assert!(
+            b2_pos < slow_pos,
+            "fast_b2 must complete before releasing slow_a: {order:?}"
+        );
+        assert!(
+            slow_pos < join_pos,
+            "join must wait for both branches: {order:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dynamic_ready_queue_fails_fast_and_drops_slow_sibling() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct DropGuard(Arc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct FailFastExecutor {
+            slow_dropped: Arc<AtomicBool>,
+            slow_started: Arc<tokio::sync::Notify>,
+        }
+
+        impl NodeExecutor for FailFastExecutor {
+            fn execute<'a>(
+                &'a self,
+                node: &'a Node,
+                _ctx: &'a ExecutionContext,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = NodeExecutionResult> + Send + 'a>>
+            {
+                let id = node.id.clone();
+                let dropped = Arc::clone(&self.slow_dropped);
+                let started = Arc::clone(&self.slow_started);
+                Box::pin(async move {
+                    if id == "slow_sibling" {
+                        let _guard = DropGuard(dropped);
+                        started.notify_one();
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        NodeExecutionResult::succeeded("{}")
+                    } else if id == "failing_branch" {
+                        started.notified().await;
+                        NodeExecutionResult::failed("boom")
+                    } else {
+                        NodeExecutionResult::succeeded("{}")
+                    }
+                })
+            }
+        }
+
+        let graph = WorkflowGraph {
+            workflow_version_id: "v1".to_string(),
+            nodes: vec![
+                Node {
+                    id: "trigger".to_string(),
+                    node_type: NodeType::Trigger,
+                    config: None,
+                },
+                Node {
+                    id: "slow_sibling".to_string(),
+                    node_type: NodeType::Delay,
+                    config: None,
+                },
+                Node {
+                    id: "failing_branch".to_string(),
+                    node_type: NodeType::Http,
+                    config: None,
+                },
+            ],
+            edges: vec![
+                Edge {
+                    source: "trigger".to_string(),
+                    target: "slow_sibling".to_string(),
+                    condition_label: None,
+                },
+                Edge {
+                    source: "trigger".to_string(),
+                    target: "failing_branch".to_string(),
+                    condition_label: None,
+                },
+            ],
+            input_schema: vec![],
+            output_schema: vec![],
+        };
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let executor = FailFastExecutor {
+            slow_dropped: Arc::clone(&dropped),
+            slow_started: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            run_workflow("exec-fail-fast", &graph, "{}", &executor, false),
+        )
+        .await
+        .expect("must fail fast without waiting for slow_sibling")
+        .expect("report");
+
+        assert_eq!(report.status, ExecutionStatus::Failed);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "slow_sibling future must be dropped on fail-fast"
+        );
     }
 }

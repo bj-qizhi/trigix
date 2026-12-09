@@ -452,11 +452,27 @@ pub(super) async fn execute_rag(
 
         if super::nodes_stream::streaming_enabled() {
             let stream_ep = format!("{}/v1/rag/generate/stream", base_url.trim_end_matches('/'));
-            if let Ok(resp) = client.post(&stream_ep).json(&request).send().await {
-                if resp.status().is_success() {
-                    if let Ok(output) = super::nodes_stream::stream_agent(resp, &node.id).await {
-                        return NodeExecutionResult::succeeded(output);
-                    }
+            match client.post(&stream_ep).json(&request).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    return match super::nodes_stream::stream_agent(resp, &node.id).await {
+                        Ok(output) => NodeExecutionResult::succeeded(output),
+                        Err(err) => err,
+                    };
+                }
+                Ok(resp) if super::nodes_stream::is_stream_unsupported_status(resp.status()) => {
+                    // Legacy AI Runtime without streaming endpoint: safe fallback below.
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    return NodeExecutionResult::failed(format!(
+                        "AI Runtime stream returned {status}: {body}"
+                    ));
+                }
+                Err(e) => {
+                    return NodeExecutionResult::failed(format!(
+                        "Failed to reach AI Runtime stream: {e}"
+                    ));
                 }
             }
         }

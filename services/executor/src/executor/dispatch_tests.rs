@@ -3254,4 +3254,148 @@ mod p0_2_security_tests {
             "gamma"
         );
     }
+
+    #[tokio::test]
+    async fn streaming_agent_failure_never_reinvokes_buffered_endpoint() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let stream_calls = Arc::new(AtomicUsize::new(0));
+        let buffered_calls = Arc::new(AtomicUsize::new(0));
+        let s_cnt = Arc::clone(&stream_calls);
+        let b_cnt = Arc::clone(&buffered_calls);
+
+        let app = Router::new()
+            .route(
+                "/v1/nodes/agent/stream",
+                post(move || {
+                    let s_cnt = Arc::clone(&s_cnt);
+                    async move {
+                        s_cnt.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            "data: {\"started\":true}\n\ndata: {\"delta\":\"partial\"}\n\ndata: {\"error\":\"tool side-effect failed\"}\n\n",
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v1/nodes/agent",
+                post(move || {
+                    let b_cnt = Arc::clone(&b_cnt);
+                    async move {
+                        b_cnt.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({ "output_json": "{\"text\":\"duplicate\"}" }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let executor = DispatchingNodeExecutor::with_egress_policy(
+            Some(format!("http://{addr}")),
+            EgressPolicy::default_deny(),
+        );
+        let node = Node {
+            id: "agent-stream-err".into(),
+            node_type: NodeType::Agent,
+            config: Some(serde_json::json!({"system_prompt": "hi"})),
+        };
+        let ctx = ctx_for("tenant-a", "{}");
+        let sink: execution_core::TokenSink = Arc::new(|_, _| {});
+
+        let result = execution_core::TENANT_ID
+            .scope(
+                Some("tenant-a".to_string()),
+                execution_core::TOKEN_SINK.scope(Some(sink), executor.execute(&node, &ctx)),
+            )
+            .await;
+
+        assert_eq!(result.status, execution_core::NodeStatus::Failed);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("tool side-effect failed"),
+            "unexpected error: {:?}",
+            result.error
+        );
+        assert_eq!(stream_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            buffered_calls.load(Ordering::SeqCst),
+            0,
+            "must never fall back to /v1/nodes/agent after stream was accepted"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_agent_falls_back_only_when_stream_route_is_unsupported() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let buffered_calls = Arc::new(AtomicUsize::new(0));
+        let b_cnt = Arc::clone(&buffered_calls);
+
+        let app = Router::new()
+            .route(
+                "/v1/nodes/agent/stream",
+                post(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/v1/nodes/agent",
+                post(move || {
+                    let b_cnt = Arc::clone(&b_cnt);
+                    async move {
+                        b_cnt.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(
+                            serde_json::json!({ "output_json": "{\"text\":\"buffered-ok\"}" }),
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let executor = DispatchingNodeExecutor::with_egress_policy(
+            Some(format!("http://{addr}")),
+            EgressPolicy::default_deny(),
+        );
+        let node = Node {
+            id: "agent-legacy".into(),
+            node_type: NodeType::Agent,
+            config: Some(serde_json::json!({"system_prompt": "hi"})),
+        };
+        let ctx = ctx_for("tenant-a", "{}");
+        let sink: execution_core::TokenSink = Arc::new(|_, _| {});
+
+        let result = execution_core::TENANT_ID
+            .scope(
+                Some("tenant-a".to_string()),
+                execution_core::TOKEN_SINK.scope(Some(sink), executor.execute(&node, &ctx)),
+            )
+            .await;
+
+        assert_eq!(result.status, execution_core::NodeStatus::Succeeded);
+        assert_eq!(buffered_calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
 }
