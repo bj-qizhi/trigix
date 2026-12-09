@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::token_usage::TokenUsageStore;
 use execution_core::{
-    run_workflow_with_progress, ExecutionReport, NodeProgressCallback, NodeReport,
+    run_workflow_with_progress_for_tenant, ExecutionReport, NodeProgressCallback, NodeReport,
 };
 use execution_core::{ExecutionStatus, NodeStatus};
 use serde::{Deserialize, Serialize};
@@ -1082,7 +1082,8 @@ where
                 Some(record.tenant_id.clone()),
                 execution_core::TOKEN_SINK.scope(
                     Some(token_sink),
-                    run_workflow_with_progress(
+                    run_workflow_with_progress_for_tenant(
+                        record.tenant_id.clone(),
                         record.id.clone(),
                         &record.graph,
                         record.input_json.clone(),
@@ -1287,6 +1288,7 @@ where
             execution_id: record.id.clone(),
             graph: record.graph.clone(),
             input_json: record.input_json.clone(),
+            dry_run: record.dry_run,
         };
 
         // Prefer the streaming endpoint so a separate/queue-mode run drives the
@@ -1450,6 +1452,7 @@ struct RemoteRunExecutionRequest {
     execution_id: String,
     graph: WorkflowGraph,
     input_json: String,
+    dry_run: bool,
 }
 
 #[derive(Clone)]

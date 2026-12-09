@@ -19,12 +19,13 @@ use workflow_core::{GraphError, WorkflowGraph};
 
 use crate::executor::DispatchingNodeExecutor;
 use crate::runtime::{
-    run_workflow, run_workflow_with_progress, ExecutionReport, NodeProgressCallback, NodeReport,
-    RuntimeError, TokenSink, TOKEN_SINK,
+    run_workflow_for_tenant, run_workflow_with_progress_for_tenant, ExecutionReport,
+    NodeProgressCallback, NodeReport, RuntimeError, TokenSink, TOKEN_SINK,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunExecutionRequest {
+    #[serde(default)]
     pub tenant_id: String,
     pub execution_id: String,
     pub graph: WorkflowGraph,
@@ -112,12 +113,14 @@ async fn run_execution_stream(
             let _ = sink_tx.try_send(Ok(SseEvent::default().event("token").data(data)));
         });
 
+        let tenant_id = request.tenant_id.clone();
         let result = futures::future::Abortable::new(
             execution_core::TENANT_ID.scope(
-                Some(request.tenant_id),
+                Some(tenant_id.clone()),
                 TOKEN_SINK.scope(
                     Some(sink),
-                    run_workflow_with_progress(
+                    run_workflow_with_progress_for_tenant(
+                        tenant_id,
                         request.execution_id,
                         &request.graph,
                         request.input_json,
@@ -175,10 +178,12 @@ async fn run_execution(
             previous.abort();
         }
     }
+    let tenant_id = request.tenant_id.clone();
     let result = futures::future::Abortable::new(
         execution_core::TENANT_ID.scope(
-            Some(request.tenant_id),
-            run_workflow(
+            Some(tenant_id.clone()),
+            run_workflow_for_tenant(
+                tenant_id,
                 request.execution_id,
                 &request.graph,
                 request.input_json,

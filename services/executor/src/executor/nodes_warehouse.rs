@@ -11,20 +11,43 @@ use crate::runtime::{ExecutionContext, NodeExecutionResult};
 use std::time::Duration;
 use workflow_core::Node;
 
+fn bind_mysql_param<'q>(
+    query: sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments>,
+    val: serde_json::Value,
+) -> sqlx::query::Query<'q, sqlx::MySql, sqlx::mysql::MySqlArguments> {
+    match val {
+        serde_json::Value::Null => query.bind(Option::<String>::None),
+        serde_json::Value::Bool(b) => query.bind(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                query.bind(i)
+            } else if let Some(f) = n.as_f64() {
+                query.bind(f)
+            } else {
+                query.bind(n.to_string())
+            }
+        }
+        serde_json::Value::String(s) => query.bind(s),
+        other => query.bind(other.to_string()),
+    }
+}
+
 // ── MySQL (sqlx) ──────────────────────────────────────────────────────────────
 pub(super) async fn execute_mysql(node: &Node, context: &ExecutionContext) -> NodeExecutionResult {
     let raw = node.config.clone().unwrap_or_default();
-    let cfg = resolve_config_strings(&raw, context);
-    let url = match cfg.get("url").and_then(|v| v.as_str()) {
-        Some(u) if !u.is_empty() => u.to_string(),
+    let url = match raw.get("url").and_then(|v| v.as_str()) {
+        Some(u) if !u.trim().is_empty() => resolve_template(u, context),
         _ => {
             return NodeExecutionResult::failed("MySQL requires 'url' (mysql://user:pass@host/db)")
         }
     };
-    let query_str = match cfg.get("query").and_then(|v| v.as_str()) {
-        Some(q) if !q.is_empty() => q.to_string(),
-        _ => return NodeExecutionResult::failed("MySQL requires 'query'"),
+    let (query_str, params) = match prepare_sql_query(&raw, context, "MySQL", "?") {
+        Ok(pair) => pair,
+        Err(e) => return NodeExecutionResult::failed(e),
     };
+    if !url.starts_with("mysql://") {
+        return NodeExecutionResult::failed("MySQL 'url' must use mysql://");
+    }
 
     let pool = match sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(1)
@@ -38,8 +61,13 @@ pub(super) async fn execute_mysql(node: &Node, context: &ExecutionContext) -> No
 
     let trimmed = query_str.trim().to_ascii_uppercase();
     let is_select = trimmed.starts_with("SELECT") || trimmed.starts_with("WITH");
+    let mut bound_query = sqlx::query(&query_str);
+    for param in params {
+        bound_query = bind_mysql_param(bound_query, param);
+    }
+
     if is_select {
-        match sqlx::query(&query_str).fetch_all(&pool).await {
+        match bound_query.fetch_all(&pool).await {
             Ok(rows) => {
                 let json_rows: Vec<serde_json::Value> = rows
                     .iter()
@@ -70,7 +98,7 @@ pub(super) async fn execute_mysql(node: &Node, context: &ExecutionContext) -> No
             Err(e) => NodeExecutionResult::failed(format!("MySQL query error: {e}")),
         }
     } else {
-        match sqlx::query(&query_str).execute(&pool).await {
+        match bound_query.execute(&pool).await {
             Ok(result) => NodeExecutionResult::succeeded(
                 serde_json::json!({ "rows_affected": result.rows_affected() }).to_string(),
             ),
@@ -329,6 +357,7 @@ mod tests {
 
     fn ctx() -> ExecutionContext {
         ExecutionContext {
+            tenant_id: "tenant-1".into(),
             execution_id: "e1".into(),
             workflow_version_id: "v1".into(),
             input_json: "{}".into(),

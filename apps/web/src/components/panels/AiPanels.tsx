@@ -279,7 +279,31 @@ export function ClaudeConfig({ set, str, num }: ConfigProps) {
   )
 }
 
-export function DatabaseConfig({ set, str }: ConfigProps) {
+export function DatabaseConfig({ config, set, str }: ConfigProps) {
+  const paramsRaw =
+    typeof config.params === 'string'
+      ? config.params
+      : Array.isArray(config.params)
+        ? JSON.stringify(config.params, null, 2)
+        : ''
+  const handleParamsChange = (raw: string) => {
+    const trimmed = raw.trim()
+    if (!trimmed) {
+      set('params', undefined)
+      return
+    }
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (Array.isArray(parsed)) {
+        set('params', parsed)
+        return
+      }
+    } catch {
+      // Keep raw string while the user is editing or passing a {{...}} template.
+    }
+    set('params', raw)
+  }
+
   return (
     <>
       <div className="field">
@@ -298,13 +322,26 @@ export function DatabaseConfig({ set, str }: ConfigProps) {
         <label>{fl("SQL Query *")}</label>
         <textarea
           rows={5}
-          placeholder={'SELECT id, name, score\nFROM leads\nWHERE status = \'active\'\nLIMIT 100'}
+          placeholder={'SELECT id, name, score\nFROM leads\nWHERE status = $1\nLIMIT $2'}
           value={str('query')}
           onChange={(e) => set('query', e.target.value)}
           style={{ fontFamily: 'monospace', fontSize: 12 }}
         />
         <span style={{ fontSize: 11, color: 'var(--muted)' }}>
-          Use <code>{'{{input.field}}'}</code> to inject values. SELECT returns <code>rows[]</code>; INSERT/UPDATE/DELETE returns <code>rows_affected</code>.
+          Use <code>$1, $2</code> placeholders and bind values in <code>params</code> (raw <code>{'{{...}}'}</code> SQL interpolation is rejected). SELECT/RETURNING returns <code>rows[]</code>; DML returns <code>rows_affected</code>.
+        </span>
+      </div>
+      <div className="field">
+        <label>{fl("Query Parameters (JSON array)")}</label>
+        <textarea
+          rows={3}
+          placeholder={'["{{input.status}}", 100]'}
+          value={paramsRaw}
+          onChange={(e) => handleParamsChange(e.target.value)}
+          style={{ fontFamily: 'monospace', fontSize: 12 }}
+        />
+        <span style={{ fontSize: 11, color: 'var(--muted)' }}>
+          Bound positionally to <code>$1, $2, ...</code>. Template expressions like <code>{'{{input.id}}'}</code> are resolved inside parameter elements.
         </span>
       </div>
       <TemplateHint />

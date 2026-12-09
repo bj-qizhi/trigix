@@ -74,6 +74,7 @@ pub(super) async fn execute_rss(
     node: &Node,
     context: &ExecutionContext,
     http_client: &reqwest::Client,
+    egress_policy: &crate::egress::EgressPolicy,
 ) -> NodeExecutionResult {
     let raw = node.config.clone().unwrap_or_default();
     let cfg = resolve_config_strings(&raw, context);
@@ -81,15 +82,20 @@ pub(super) async fn execute_rss(
         Some(u) if !u.is_empty() => u.to_string(),
         _ => return NodeExecutionResult::failed("RSS requires 'url'"),
     };
+    if let Err(reason) = crate::egress::validate_url(&url, egress_policy).await {
+        return NodeExecutionResult::failed(format!("RSS {reason}"));
+    }
     let limit = cfg.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
 
-    let bytes = match http_client.get(&url).send().await {
+    let body = match http_client.get(&url).send().await {
         Ok(resp) => {
             if !resp.status().is_success() {
                 let code = resp.status().as_u16();
                 return NodeExecutionResult::failed(format!("RSS fetch HTTP {code}"));
             }
-            match resp.bytes().await {
+            match crate::egress::read_bounded_text(resp, crate::egress::MAX_EGRESS_RESPONSE_BYTES)
+                .await
+            {
                 Ok(b) => b,
                 Err(e) => return NodeExecutionResult::failed(format!("RSS read error: {e}")),
             }
@@ -98,7 +104,7 @@ pub(super) async fn execute_rss(
     };
 
     // feed-rs parses RSS 2.0 / RSS 1.0 / Atom / JSON Feed uniformly.
-    let feed = match feed_rs::parser::parse(bytes.as_ref()) {
+    let feed = match feed_rs::parser::parse(body.as_bytes()) {
         Ok(f) => f,
         Err(e) => return NodeExecutionResult::failed(format!("RSS parse error: {e}")),
     };
@@ -151,6 +157,7 @@ mod tests {
 
     fn ctx() -> ExecutionContext {
         ExecutionContext {
+            tenant_id: "tenant-1".into(),
             execution_id: "e1".into(),
             workflow_version_id: "v1".into(),
             input_json: "{}".into(),
@@ -216,7 +223,7 @@ mod tests {
             node_type: NodeType::Rss,
             config: Some(serde_json::json!({"limit":5})),
         };
-        let r = execute_rss(&n, &ctx(), &c).await;
+        let r = execute_rss(&n, &ctx(), &c, &crate::egress::EgressPolicy::default_deny()).await;
         assert!(r.error.as_deref().unwrap_or("").contains("url"));
     }
 }

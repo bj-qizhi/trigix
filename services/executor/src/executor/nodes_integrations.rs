@@ -180,6 +180,7 @@ pub(super) async fn execute_webhook_send(
     node: &Node,
     context: &ExecutionContext,
     http_client: &reqwest::Client,
+    egress_policy: &crate::egress::EgressPolicy,
 ) -> NodeExecutionResult {
     let cfg = match node.config.as_ref() {
         Some(c) => c,
@@ -189,6 +190,9 @@ pub(super) async fn execute_webhook_send(
         Some(u) => resolve_template(u, context),
         None => return NodeExecutionResult::failed("Webhook node missing 'url'"),
     };
+    if let Err(reason) = crate::egress::validate_url(&url_tmpl, egress_policy).await {
+        return NodeExecutionResult::failed(format!("Webhook {reason}"));
+    }
 
     let mut req = http_client.post(&url_tmpl);
 
@@ -215,7 +219,10 @@ pub(super) async fn execute_webhook_send(
         Ok(resp) => {
             let status = resp.status().as_u16();
             let ok = resp.status().is_success();
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text =
+                crate::egress::read_bounded_text(resp, crate::egress::MAX_EGRESS_RESPONSE_BYTES)
+                    .await
+                    .unwrap_or_default();
             if ok {
                 NodeExecutionResult::succeeded(
                     serde_json::json!({ "status": status, "ok": true }).to_string(),

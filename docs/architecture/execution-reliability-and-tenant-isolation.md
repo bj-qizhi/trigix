@@ -33,6 +33,34 @@ Operators should set the reclaim threshold above the expected maximum healthy
 Execution duration. Long-running Approval and Wait Nodes require particular
 care because process-local suspension cannot survive a process restart yet.
 
+## Executor egress, SQL, code, and cache boundaries
+
+Outbound HTTP requests from workflow Nodes pass through a shared Rust egress
+policy (`services/executor/src/egress.rs`) mirroring the AI Runtime's locked-down
+egress model:
+
+- **Default-deny egress**: External HTTP requests are blocked unless the
+  destination host is listed in `EXECUTOR_HTTP_ALLOW_HOSTS` or
+  `EXECUTOR_HTTP_ALLOW_PUBLIC=true` is explicitly enabled.
+- **SSRF and DNS-rebinding defense**: Public egress rejects loopback, private,
+  link-local (cloud metadata), CGNAT, IPv4-mapped IPv6, ULA, NAT64, multicast,
+  and reserved IP ranges. A custom `reqwest::dns::Resolve` implementation
+  validates every resolved address once and hands those exact `SocketAddr`s to
+  hyper while preserving `Host` and TLS SNI; literal-IP URLs are checked before
+  dispatch across external HTTP Nodes, redirects are disabled (`Policy::none()`),
+  and response bodies are bounded to 2 MiB. Operator-configured
+  `AI_RUNTIME_BASE_URL` calls use a dedicated internal client.
+- **Parameterized SQL and Rhai scope isolation**: PostgreSQL (`database`) and
+  MySQL (`mysql`) Nodes reject `{{...}}` template interpolation inside raw SQL
+  queries and bind typed values through the `params` array (`$1, $2` / `?`).
+  `code` Nodes execute Rhai source verbatim against typed `input` and `nodes`
+  scope variables without pre-interpolating templates into script text.
+- **Tenant-isolated Node output cache**: `node_cache_key` requires a non-empty
+  `tenant_id` (and non-`dry_run` execution) and hashes `tenant_id`,
+  `workflow_version_id`, Node type/ID, resolved config, `input_json`, and
+  canonically sorted upstream `node_outputs`. Missing tenant scope fails closed
+  by bypassing the shared cache.
+
 ## Tenant isolation
 
 Every Store query must continue binding `tenant_id`; callers must treat a record
