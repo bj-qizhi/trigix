@@ -17,6 +17,7 @@ import random
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
+from .context import ContextPolicy, LoopGuard, bound_tool_output, compact_messages
 from .tools import Tool
 
 # Transient LLM API failures worth retrying. Both the Anthropic and OpenAI SDKs
@@ -83,8 +84,10 @@ class AgentResult:
     steps: list = field(default_factory=list)
     # Token usage summed across every model turn in the loop.
     usage: dict = field(default_factory=lambda: {"input_tokens": 0, "output_tokens": 0})
-    # "end_turn" on normal completion, or "max_iterations" when step budget is exhausted.
+    # "end_turn" on normal completion, or "max_iterations" / "loop_detected" /
+    # "token_budget_exceeded" when terminated early by a guard.
     stop_reason: str = "end_turn"
+    compactions: int = 0
 
 
 async def run_agent_loop(
@@ -94,18 +97,33 @@ async def run_agent_loop(
     tools: list[Tool],
     max_iterations: int = 6,
     on_text_delta: Callable[[str], None] | None = None,
+    *,
+    context_policy: ContextPolicy | None = None,
+    initial_history: list[dict[str, Any]] | None = None,
 ) -> AgentResult:
     """Drive the model: while it requests tools, execute them and feed the
-    results back; stop when it returns a final text answer or the iteration
-    budget is exhausted."""
+    results back; apply context compaction, tool-output bounding, repeat-call
+    loop detection, and optional token budget circuit breaking."""
+    policy = context_policy or ContextPolicy()
+    guard = LoopGuard(
+        max_repeats=policy.max_repeat_tool_calls,
+        max_strikes=policy.max_deadlock_strikes,
+    )
     tool_map = {t.name: t for t in tools}
     schemas = [
         {"name": t.name, "description": t.description, "input_schema": t.input_schema}
         for t in tools
     ]
-    messages: list[dict[str, Any]] = [{"role": "user", "content": user_message}]
+    messages: list[dict[str, Any]] = []
+    for item in initial_history or []:
+        role = item.get("role")
+        content = item.get("content")
+        if role in ("user", "assistant") and content is not None:
+            messages.append({"role": role, "content": str(content)})
+    messages.append({"role": "user", "content": user_message})
     steps: list[dict] = []
     usage = {"input_tokens": 0, "output_tokens": 0}
+    compactions = 0
 
     def _accumulate(turn: dict) -> None:
         usage["input_tokens"] += int(turn.get("input_tokens", 0) or 0)
@@ -118,21 +136,53 @@ async def run_agent_loop(
 
     try:
         for _ in range(max(1, max_iterations)):
+            messages, did_compact = compact_messages(
+                system,
+                messages,
+                max_context_tokens=policy.max_context_tokens,
+                keep_recent_turns=policy.keep_recent_turns,
+            )
+            if did_compact:
+                compactions += 1
+
             resp = await llm.respond(system, messages, schemas, on_text_delta=on_text_delta)
             _accumulate(resp.usage)
             if not resp.tool_calls:
-                return AgentResult(output=resp.text or "", steps=steps, usage=usage)
+                return AgentResult(
+                    output=resp.text or "",
+                    steps=steps,
+                    usage=usage,
+                    stop_reason="end_turn",
+                    compactions=compactions,
+                )
+
+            if (
+                policy.max_total_tokens is not None
+                and policy.max_total_tokens > 0
+                and (usage["input_tokens"] + usage["output_tokens"]) >= policy.max_total_tokens
+            ):
+                return AgentResult(
+                    output=resp.text or "(agent stopped: token budget exceeded)",
+                    steps=steps,
+                    usage=usage,
+                    stop_reason="token_budget_exceeded",
+                    compactions=compactions,
+                )
 
             messages.append({"role": "assistant", "content": resp.assistant_content})
 
             async def _run_one(call: ToolCall) -> str:
                 if call.parse_error:
                     return f"error: {call.parse_error}"
+                blocked_reason = guard.check(call.name, call.input)
+                if blocked_reason is not None:
+                    return blocked_reason
                 tool = tool_map.get(call.name)
                 if tool is None:
                     return f"error: unknown tool '{call.name}'"
                 try:
-                    return await tool.run(call.input)
+                    raw = await tool.run(call.input)
+                    return bound_tool_output(str(raw), policy.max_tool_output_chars)
                 except Exception as exc:  # surface tool errors back to the model
                     return f"error: {exc}"
 
@@ -148,11 +198,21 @@ async def run_agent_loop(
                 )
             messages.append({"role": "user", "content": results})
 
+            if guard.deadlocked:
+                return AgentResult(
+                    output="(agent stopped: repeated tool-call loop detected)",
+                    steps=steps,
+                    usage=usage,
+                    stop_reason="loop_detected",
+                    compactions=compactions,
+                )
+
         return AgentResult(
             output="(agent reached the maximum number of steps without a final answer)",
             steps=steps,
             usage=usage,
             stop_reason="max_iterations",
+            compactions=compactions,
         )
     finally:
         await _cleanup()

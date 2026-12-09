@@ -477,6 +477,100 @@ async def _cleanup_browser(close: ToolRun) -> None:
         pass
 
 
+def memory_tools(
+    memory_store: Any,
+    tenant_id: str,
+    namespace: str = "default",
+) -> list[Tool]:
+    """Tenant-isolated Long-Term Memory tools (`memory_search` and `memory_write`).
+
+    `tenant_id` is bound from the authenticated host request and cannot be
+    overridden by LLM tool arguments.
+    """
+    bound_tenant = (tenant_id or "").strip()
+    bound_ns = (namespace or "default").strip() or "default"
+
+    async def search(args: dict) -> str:
+        if not bound_tenant:
+            return "error: memory tool requires authenticated tenant_id"
+        query = str(args.get("query") or "").strip()
+        if not query:
+            return "error: 'query' is required"
+        top_k = max(1, min(int(args.get("top_k", 5) or 5), 20))
+        hits = await memory_store.search_long_term(
+            bound_tenant, query, namespace=bound_ns, top_k=top_k
+        )
+        return json.dumps(
+            [
+                {
+                    "id": h.id,
+                    "key": h.key,
+                    "content": h.content,
+                    "importance": h.importance,
+                    "score": h.score,
+                }
+                for h in hits
+            ],
+            ensure_ascii=False,
+        )
+
+    async def write(args: dict) -> str:
+        if not bound_tenant:
+            return "error: memory tool requires authenticated tenant_id"
+        content = str(args.get("content") or "").strip()
+        if not content:
+            return "error: 'content' is required"
+        key = str(args.get("key") or "").strip()
+        importance = float(args.get("importance", 0.5) or 0.5)
+        entry = await memory_store.put_long_term(
+            bound_tenant,
+            content,
+            namespace=bound_ns,
+            key=key,
+            importance=importance,
+        )
+        return json.dumps(
+            {"saved": True, "id": entry.id, "key": entry.key, "namespace": entry.namespace},
+            ensure_ascii=False,
+        )
+
+    return [
+        Tool(
+            name="memory_search",
+            description=(
+                "Search tenant-scoped Long-Term Memory for previously saved facts, "
+                "user preferences, or prior execution lessons."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Semantic search query."},
+                    "top_k": {"type": "integer", "description": "Max results (1-20, default 5)."},
+                },
+                "required": ["query"],
+            },
+            run=search,
+        ),
+        Tool(
+            name="memory_write",
+            description=(
+                "Persist a concise, durable fact or preference into tenant-scoped "
+                "Long-Term Memory for future sessions."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "Fact or preference to remember."},
+                    "key": {"type": "string", "description": "Optional stable key to update in place."},
+                    "importance": {"type": "number", "description": "Importance weight in [0.0, 1.0]."},
+                },
+                "required": ["content"],
+            },
+            run=write,
+        ),
+    ]
+
+
 def build_tools(
     names: list[str],
     store: Any = None,
@@ -493,6 +587,8 @@ def build_tools(
     browser_allowed_actions: list[str] | None = None,
     browser_max_steps: int = 12,
     browser_max_duration_seconds: int = 120,
+    memory_store: Any = None,
+    memory_namespace: str = "default",
 ) -> list[Tool]:
     """Resolve enabled tool names into Tool instances. Unknown names and
     rag_search without a store are skipped. `node_tools` are explicit custom
@@ -505,6 +601,8 @@ def build_tools(
             tools.append(rag_search_tool(store, tenant_id, default_kb))
         elif name == "http_request":
             tools.append(http_request_tool(http_allow_hosts, http_allow_public))
+        elif name == "memory" and memory_store is not None:
+            tools.extend(memory_tools(memory_store, tenant_id, memory_namespace))
         elif name == "browser":
             tools.extend(
                 browser_runtime_tools(
