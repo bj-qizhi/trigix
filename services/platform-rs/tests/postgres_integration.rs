@@ -183,6 +183,7 @@ async fn execution_transitions_are_durable_and_terminal_state_wins() {
                 execution_id: completed.id.clone(),
                 status: execution_core::ExecutionStatus::Succeeded,
                 node_results: vec![],
+                suspended: None,
             },
         )
         .await
@@ -201,6 +202,7 @@ async fn execution_transitions_are_durable_and_terminal_state_wins() {
                 execution_id: failed.id.clone(),
                 status: execution_core::ExecutionStatus::Succeeded,
                 node_results: vec![],
+                suspended: None,
             },
         )
         .await
@@ -224,6 +226,78 @@ async fn execution_transitions_are_durable_and_terminal_state_wins() {
     assert!(transitions.iter().any(|(id, to, from)| {
         id == &failed.id && to == "failed" && from.as_deref() == Some("running")
     }));
+
+    // Verify durable suspension, atomic claim_resume (exactly once), and due-resume lookup.
+    let suspended_exec = store
+        .create(request())
+        .await
+        .expect("create suspended execution");
+    let due_ts = 1_700_000_000_u64;
+    let paused = store
+        .suspend(
+            &tenant_id,
+            &suspended_exec.id,
+            execution_core::ExecutionReport {
+                execution_id: suspended_exec.id.clone(),
+                status: execution_core::ExecutionStatus::WaitingApproval,
+                node_results: vec![execution_core::NodeReport {
+                    node_id: "trigger".to_string(),
+                    status: execution_core::NodeStatus::Succeeded,
+                    output_json: Some("{}".to_string()),
+                    error: None,
+                    duration_ms: 1,
+                    started_at_ms: 0,
+                    retry_count: 0,
+                }],
+                suspended: Some(execution_core::ExecutionSuspension {
+                    node_id: "wait_1".to_string(),
+                    kind: execution_core::SuspensionKind::WaitDuration { waited_secs: 5 },
+                    resume_at: Some(due_ts),
+                }),
+            },
+        )
+        .await
+        .expect("suspend execution");
+    assert_eq!(
+        paused.status,
+        execution_core::ExecutionStatus::WaitingApproval
+    );
+    assert_eq!(paused.suspended_node_id.as_deref(), Some("wait_1"));
+    assert_eq!(paused.resume_at, Some(due_ts));
+
+    let due = store
+        .list_due_resumes(due_ts)
+        .await
+        .expect("list due resumes");
+    assert!(due.iter().any(|r| r.id == suspended_exec.id));
+
+    let wait_done = trigix_platform::execution::NodeExecutionRecord {
+        node_id: "wait_1".to_string(),
+        node_type: "wait".to_string(),
+        status: execution_core::NodeStatus::Succeeded,
+        output_json: Some(r#"{"resumed":true,"mode":"duration","waited_secs":5}"#.to_string()),
+        error: None,
+        duration_ms: 5000,
+        started_at_ms: 1,
+        retry_count: 0,
+    };
+    let first_claim = store
+        .claim_resume(&tenant_id, &suspended_exec.id, wait_done.clone())
+        .await
+        .expect("first claim");
+    assert!(first_claim.is_some());
+    assert_eq!(
+        first_claim.as_ref().unwrap().status,
+        execution_core::ExecutionStatus::Running
+    );
+    assert!(first_claim.as_ref().unwrap().suspended_node_id.is_none());
+
+    // Second concurrent claim must return None (exactly-once resume).
+    let second_claim = store
+        .claim_resume(&tenant_id, &suspended_exec.id, wait_done)
+        .await
+        .expect("second claim");
+    assert!(second_claim.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

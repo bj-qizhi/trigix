@@ -419,14 +419,56 @@ async fn execution_events(
     Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default())
 }
 
-async fn approve_execution(
-    State(state): State<AppState>,
-    Path(execution_id): Path<String>,
-    Json(body): Json<ApprovalBody>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+async fn resolve_approval_or_resume(
+    state: &AppState,
+    claims: &Option<Claims>,
+    execution_id: &str,
+    body: &ApprovalBody,
+    approved: bool,
+) -> Result<String, ApiError> {
+    let body_tenant = body.tenant_id.as_deref().unwrap_or("");
+    let effective_tenant = effective_tenant_id(claims, body_tenant);
+
+    // 1. Prefer durable suspension resume (survives process restarts and works
+    //    across instances). Enforce tenant isolation whenever authenticated or
+    //    a tenant_id is supplied; only allow id-only lookup in unauthenticated
+    //    dev/test mode when no tenant was specified.
+    let durable_target = if !effective_tenant.is_empty() {
+        state
+            .execution_service
+            .get(&effective_tenant, execution_id)
+            .await
+            .ok()
+            .filter(|rec| rec.status == ExecutionStatus::WaitingApproval)
+    } else if claims.is_none() {
+        state
+            .execution_service
+            .get_suspended_by_id(execution_id)
+            .await
+            .ok()
+    } else {
+        None
+    };
+
+    if let Some(record) = durable_target {
+        let persisted_graph = strip_injected_sub_graphs(record.graph.clone());
+        let runtime_graph =
+            prepare_runtime_graph(&persisted_graph, state, &record.tenant_id, DEFAULT_SET).await;
+        state
+            .execution_service
+            .resume_suspended(&record.tenant_id, &record.id, approved, Some(runtime_graph))
+            .await
+            .map_err(|_| ApiError {
+                status: StatusCode::NOT_FOUND,
+                message: "NoApprovalPending".to_string(),
+            })?;
+        return Ok(record.tenant_id);
+    }
+
+    // 2. Fallback to process-local ApprovalGate (legacy / direct gate tests).
     state
         .approval_gate
-        .resolve(&execution_id, true)
+        .resolve(execution_id, approved)
         .await
         .map_err(|e| match e {
             GateError::NotFound => ApiError {
@@ -434,12 +476,23 @@ async fn approve_execution(
                 message: "NoApprovalPending".to_string(),
             },
         })?;
+    Ok(effective_tenant)
+}
+
+async fn approve_execution(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Option<Claims>>,
+    Path(execution_id): Path<String>,
+    Json(body): Json<ApprovalBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let audit_tenant =
+        resolve_approval_or_resume(&state, &claims, &execution_id, &body, true).await?;
     let comment_meta = body
         .comment
         .as_ref()
         .map(|c| serde_json::json!({ "comment": c }));
     state.audit_store.record(
-        body.tenant_id.as_deref().unwrap_or(""),
+        &audit_tenant,
         audit_action::EXECUTION_APPROVED,
         "execution",
         &execution_id,
@@ -452,25 +505,18 @@ async fn approve_execution(
 
 async fn reject_execution(
     State(state): State<AppState>,
+    Extension(claims): Extension<Option<Claims>>,
     Path(execution_id): Path<String>,
     Json(body): Json<ApprovalBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state
-        .approval_gate
-        .resolve(&execution_id, false)
-        .await
-        .map_err(|e| match e {
-            GateError::NotFound => ApiError {
-                status: StatusCode::NOT_FOUND,
-                message: "NoApprovalPending".to_string(),
-            },
-        })?;
+    let audit_tenant =
+        resolve_approval_or_resume(&state, &claims, &execution_id, &body, false).await?;
     let comment_meta = body
         .comment
         .as_ref()
         .map(|c| serde_json::json!({ "comment": c }));
     state.audit_store.record(
-        body.tenant_id.as_deref().unwrap_or(""),
+        &audit_tenant,
         audit_action::EXECUTION_REJECTED,
         "execution",
         &execution_id,
@@ -606,31 +652,52 @@ async fn retry_execution(
     let persisted_graph = strip_injected_sub_graphs(original.graph.clone());
     let runtime_graph =
         prepare_runtime_graph(&persisted_graph, &state, &original.tenant_id, DEFAULT_SET).await;
+    let seed_nodes = if body.resume_from_checkpoint {
+        original
+            .node_results
+            .iter()
+            .filter(|nr| {
+                matches!(
+                    nr.status,
+                    execution_core::NodeStatus::Succeeded | execution_core::NodeStatus::Skipped
+                )
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let record = state
         .execution_service
-        .start(StartExecutionRequest {
-            tenant_id: original.tenant_id.clone(),
-            workflow_id: original.workflow_id.clone(),
-            workflow_version_id: original.workflow_version_id.clone(),
-            graph: persisted_graph,
-            runtime_graph: Some(runtime_graph),
-            input_json: body
-                .input_json
-                .clone()
-                .unwrap_or_else(|| original.input_json.clone()),
-            label: body.label.clone().or_else(|| original.label.clone()),
-            callback_url: None,
-            trigger_type: Some("retry".to_string()),
-            dry_run: false,
-            retried_from: Some(execution_id.clone()),
-        })
+        .start_from_checkpoint(
+            StartExecutionRequest {
+                tenant_id: original.tenant_id.clone(),
+                workflow_id: original.workflow_id.clone(),
+                workflow_version_id: original.workflow_version_id.clone(),
+                graph: persisted_graph,
+                runtime_graph: Some(runtime_graph),
+                input_json: body
+                    .input_json
+                    .clone()
+                    .unwrap_or_else(|| original.input_json.clone()),
+                label: body.label.clone().or_else(|| original.label.clone()),
+                callback_url: None,
+                trigger_type: Some("retry".to_string()),
+                dry_run: false,
+                retried_from: Some(execution_id.clone()),
+            },
+            seed_nodes,
+        )
         .await?;
     state.audit_store.record(
         &tenant_id,
         audit_action::EXECUTION_RETRIED,
         "execution",
         &record.id,
-        Some(serde_json::json!({ "retried_from": execution_id })),
+        Some(serde_json::json!({
+            "retried_from": execution_id,
+            "resume_from_checkpoint": body.resume_from_checkpoint,
+        })),
     );
     Ok((StatusCode::CREATED, Json(record)))
 }
@@ -1867,5 +1934,408 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+    }
+
+    #[tokio::test]
+    async fn durable_approval_survives_process_restart_and_resumes_from_checkpoint() {
+        let _drain_guard = START_EXEC_TEST_LOCK.lock().await;
+
+        // Shared durable store backing two independent router instances
+        // (instance 1 suspends; instance 2 has a brand-new empty ApprovalGate).
+        let shared_store = PlatformExecutionStore::memory();
+        let cred_store = PlatformCredentialStore::default();
+        let wf_store = PlatformWorkflowVersionStore::memory_with_dev_seed();
+
+        let gate_instance_1 = Arc::new(ApprovalGate::default());
+        let service_1 = ExecutionService::new(
+            shared_store.clone(),
+            PlatformExecutorClient::inline_with_gate(
+                shared_store.clone(),
+                Arc::clone(&gate_instance_1),
+            ),
+        );
+        let app_1 = router_with_services(
+            service_1,
+            WorkflowService::new(wf_store.clone()),
+            PlatformWebhookStore::default(),
+            gate_instance_1,
+            cred_store.clone(),
+        );
+
+        let request_body = json!({
+            "tenant_id": "tenant-1",
+            "workflow_id": "wf-durable",
+            "workflow_version_id": "v-durable",
+            "graph": {
+                "workflow_version_id": "v-durable",
+                "nodes": [
+                    { "id": "trigger", "type": "trigger" },
+                    {
+                        "id": "prep",
+                        "type": "transform",
+                        "config": { "template": { "prepared": "{{input.order_id}}" } }
+                    },
+                    { "id": "approve", "type": "approval" },
+                    {
+                        "id": "finalize",
+                        "type": "transform",
+                        "config": {
+                            "template": {
+                                "order": "{{prep.prepared}}",
+                                "approved": "{{approve.approved}}"
+                            }
+                        }
+                    }
+                ],
+                "edges": [
+                    { "source": "trigger", "target": "prep" },
+                    { "source": "prep", "target": "approve" },
+                    { "source": "approve", "target": "finalize" }
+                ]
+            },
+            "input_json": r#"{"order_id":"ORD-42"}"#
+        });
+
+        let start_resp = app_1
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/executions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_resp.status(), StatusCode::ACCEPTED);
+        let start_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(start_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let execution_id = start_json["id"].as_str().unwrap().to_string();
+
+        // Wait until durably suspended in the shared store.
+        for _ in 0..100 {
+            let rec = shared_store.get("tenant-1", &execution_id).await.unwrap();
+            if rec.status == ExecutionStatus::WaitingApproval {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let paused = shared_store.get("tenant-1", &execution_id).await.unwrap();
+        assert_eq!(paused.status, ExecutionStatus::WaitingApproval);
+        assert_eq!(paused.suspended_node_id.as_deref(), Some("approve"));
+        assert_eq!(paused.suspension_kind.as_deref(), Some("approval"));
+        assert!(
+            paused
+                .node_results
+                .iter()
+                .any(|n| n.node_id == "prep" && n.status == execution_core::NodeStatus::Succeeded),
+            "upstream prep node must be checkpointed before suspending"
+        );
+        // Drop instance 1 entirely to simulate process restart.
+        drop(app_1);
+
+        // Boot fresh instance 2 with a brand-new empty ApprovalGate.
+        let gate_instance_2 = Arc::new(ApprovalGate::default());
+        let service_2 = ExecutionService::new(
+            shared_store.clone(),
+            PlatformExecutorClient::inline_with_gate(
+                shared_store.clone(),
+                Arc::clone(&gate_instance_2),
+            ),
+        );
+        let app_2 = router_with_services(
+            service_2,
+            WorkflowService::new(wf_store),
+            PlatformWebhookStore::default(),
+            gate_instance_2,
+            cred_store,
+        );
+
+        let approve_resp = app_2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/executions/{execution_id}/approve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"tenant_id": "tenant-1"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approve_resp.status(), StatusCode::OK);
+
+        // Wait for resumed execution to finish on instance 2.
+        for _ in 0..100 {
+            let rec = shared_store.get("tenant-1", &execution_id).await.unwrap();
+            if rec.status == ExecutionStatus::Succeeded {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let done = shared_store.get("tenant-1", &execution_id).await.unwrap();
+        assert_eq!(done.status, ExecutionStatus::Succeeded);
+        assert!(done.suspended_node_id.is_none());
+        let finalize_out: serde_json::Value = serde_json::from_str(
+            done.node_results
+                .iter()
+                .find(|n| n.node_id == "finalize")
+                .and_then(|n| n.output_json.as_deref())
+                .expect("finalize output"),
+        )
+        .unwrap();
+        assert_eq!(finalize_out["order"], "ORD-42");
+        assert_eq!(finalize_out["approved"], "true");
+    }
+
+    #[tokio::test]
+    async fn durable_wait_duration_suspends_and_auto_resumes_when_due() {
+        let _drain_guard = START_EXEC_TEST_LOCK.lock().await;
+        let app = router();
+
+        let request_body = json!({
+            "tenant_id": "tenant-1",
+            "workflow_id": "wf-wait",
+            "workflow_version_id": "v-wait",
+            "graph": {
+                "workflow_version_id": "v-wait",
+                "nodes": [
+                    { "id": "trigger", "type": "trigger" },
+                    { "id": "pause", "type": "wait", "config": { "mode": "duration", "seconds": 1 } },
+                    {
+                        "id": "after",
+                        "type": "transform",
+                        "config": { "template": { "waited": "{{pause.waited_secs}}" } }
+                    }
+                ],
+                "edges": [
+                    { "source": "trigger", "target": "pause" },
+                    { "source": "pause", "target": "after" }
+                ]
+            },
+            "input_json": "{}"
+        });
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/executions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let payload: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let execution_id = payload["id"].as_str().unwrap().to_string();
+
+        // Immediately transitions to durable waiting_approval with resume_at set.
+        let mut saw_waiting = false;
+        for _ in 0..40 {
+            let get_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/executions/{execution_id}?tenant_id=tenant-1"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let rec: serde_json::Value =
+                serde_json::from_slice(&to_bytes(get_resp.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            if rec["status"] == "waiting_approval" && rec["resume_at"].is_u64() {
+                assert_eq!(rec["suspended_node_id"], "pause");
+                saw_waiting = true;
+                break;
+            }
+            if rec["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_waiting,
+            "timed wait must suspend durably with resume_at"
+        );
+
+        // Wait for background timer runner to claim and resume it.
+        let mut final_rec = serde_json::Value::Null;
+        for _ in 0..80 {
+            let get_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/executions/{execution_id}?tenant_id=tenant-1"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            final_rec =
+                serde_json::from_slice(&to_bytes(get_resp.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            if final_rec["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(final_rec["status"], "succeeded");
+    }
+
+    #[tokio::test]
+    async fn retry_with_resume_from_checkpoint_preserves_succeeded_nodes() {
+        let _drain_guard = START_EXEC_TEST_LOCK.lock().await;
+        let app = router();
+
+        // `ok_step` captures input.tag from the original run; `gate_assert`
+        // fails when input.allow != "yes". On checkpoint retry with new input
+        // `{"tag":"CHANGED","allow":"yes"}`, `ok_step` must be skipped so its
+        // checkpointed output keeps `"ORIGINAL"` while `gate_assert` succeeds!
+        let request_body = json!({
+            "tenant_id": "tenant-1",
+            "workflow_id": "wf-cp-retry",
+            "workflow_version_id": "v-cp-retry",
+            "graph": {
+                "workflow_version_id": "v-cp-retry",
+                "nodes": [
+                    { "id": "trigger", "type": "trigger" },
+                    {
+                        "id": "ok_step",
+                        "type": "transform",
+                        "config": { "template": { "tag": "{{input.tag}}" } }
+                    },
+                    {
+                        "id": "gate_assert",
+                        "type": "assert",
+                        "config": {
+                            "condition": "{{input.allow}}",
+                            "message": "not allowed yet"
+                        }
+                    },
+                    {
+                        "id": "final_step",
+                        "type": "transform",
+                        "config": { "template": { "preserved_tag": "{{ok_step.tag}}" } }
+                    }
+                ],
+                "edges": [
+                    { "source": "trigger", "target": "ok_step" },
+                    { "source": "ok_step", "target": "gate_assert" },
+                    { "source": "gate_assert", "target": "final_step" }
+                ]
+            },
+            "input_json": r#"{"tag":"ORIGINAL","allow":false}"#
+        });
+
+        let start_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/executions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(request_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let start_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(start_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let orig_id = start_json["id"].as_str().unwrap().to_string();
+
+        // Wait for original run to fail at gate_assert.
+        for _ in 0..100 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/executions/{orig_id}?tenant_id=tenant-1"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let rec: serde_json::Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            if rec["status"] == "failed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // Retry with resume_from_checkpoint = true and fixed input.allow = true.
+        let retry_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/executions/{orig_id}/retry"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tenant_id": "tenant-1",
+                            "input_json": r#"{"tag":"CHANGED","allow":true}"#,
+                            "resume_from_checkpoint": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry_resp.status(), StatusCode::CREATED);
+        let retry_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(retry_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let retry_id = retry_json["id"].as_str().unwrap().to_string();
+
+        let mut recovered = serde_json::Value::Null;
+        for _ in 0..100 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/executions/{retry_id}?tenant_id=tenant-1"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            recovered =
+                serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            if recovered["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(recovered["status"], "succeeded");
+        let final_node = recovered["node_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node_id"] == "final_step")
+            .expect("final_step");
+        let final_out: serde_json::Value =
+            serde_json::from_str(final_node["output_json"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            final_out["preserved_tag"], "ORIGINAL",
+            "ok_step must be skipped and reuse its original checkpointed output"
+        );
     }
 }

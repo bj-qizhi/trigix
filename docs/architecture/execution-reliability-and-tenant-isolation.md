@@ -48,8 +48,35 @@ emits structured `_agent_stop_reason: "max_iterations"` and
 `_agent_truncated: true` metadata.
 
 Operators should set the reclaim threshold above the expected maximum healthy
-Execution duration. Long-running Approval and Wait Nodes require particular
-care because process-local suspension cannot survive a process restart yet.
+Execution duration.
+
+## Durable suspension and node-level checkpoints
+
+Long-running `Approval` and `Wait` (`mode: "resume"` and `mode: "duration"`)
+Nodes no longer pin worker tasks or hold process-local `oneshot` channels /
+`sleep` timers across restarts:
+
+- **Suspend and release**: When `durable_suspension` is active, `Approval` and
+  `Wait` Nodes return `NodeExecutionResult::suspended(kind, resume_at)`. The
+  `execution_core` driver allows any already-active independent sibling branches
+  to finish and checkpoint, then returns `ExecutionStatus::WaitingApproval` with
+  `ExecutionSuspension { node_id, kind, resume_at }`. The store persists
+  completed Node outputs in `af_node_executions` and transitions `af_executions`
+  to `waiting_approval` (`suspended_node_id`, `suspension_kind`, `resume_at`,
+  added in migration `0079_af_execution_durable_suspension.sql`), releasing the
+  worker task immediately.
+- **Exactly-once resume**: `POST /v1/executions/{id}/approve`,
+  `POST /v1/executions/{id}/reject`, and the background `spawn_wait_resume_runner`
+  (querying the partial index `idx_af_executions_due_resume` for
+  `resume_at <= now`) atomically claim `waiting_approval -> running` via
+  `ExecutionStore::claim_resume`, persist the resolved Node checkpoint, re-resolve
+  transient credentials/env/sub-workflows via `prepare_runtime_graph`, and
+  re-dispatch via `run_workflow_from_checkpoint` (`CheckpointMode::ResumeSuspended`),
+  skipping all previously completed Nodes.
+- **Incremental checkpoint recovery**: `POST /v1/executions/{id}/retry` accepts
+  `resume_from_checkpoint: true`, seeding the retried Execution with all
+  `Succeeded` and `Skipped` Node checkpoints from the original run so only
+  failed and unreached Nodes execute.
 
 ## Executor egress, SQL, code, and cache boundaries
 

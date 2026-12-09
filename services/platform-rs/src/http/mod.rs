@@ -214,6 +214,7 @@ pub struct AppState {
 pub fn router() -> Router {
     let state = default_app_state();
     spawn_schedule_runner(state.clone());
+    spawn_wait_resume_runner(state.clone());
     spawn_execution_timeout_guard(state.clone());
     spawn_credential_expiry_checker(state.clone());
     spawn_device_stale_guard(state.clone());
@@ -402,6 +403,35 @@ fn spawn_execution_timeout_guard(state: AppState) {
 }
 
 /// Background task: checks for credentials expiring within 7 days and pushes notifications.
+/// Polls for durably suspended timed `Wait` nodes whose `resume_at <= now` and
+/// atomically claims & re-dispatches them from their persisted checkpoints.
+fn spawn_wait_resume_runner(state: AppState) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let now = crate::execution::unix_now();
+            if let Ok(due) = state.execution_service.list_due_resumes(now).await {
+                for rec in due {
+                    let persisted_graph = strip_injected_sub_graphs(rec.graph.clone());
+                    let runtime_graph = prepare_runtime_graph(
+                        &persisted_graph,
+                        &state,
+                        &rec.tenant_id,
+                        DEFAULT_SET,
+                    )
+                    .await;
+                    let _ = state
+                        .execution_service
+                        .resume_suspended(&rec.tenant_id, &rec.id, true, Some(runtime_graph))
+                        .await;
+                }
+            }
+        }
+    });
+}
+
 /// Runs every 6 hours. Only notifies once per credential per check window.
 fn spawn_credential_expiry_checker(state: AppState) {
     tokio::spawn(async move {
@@ -644,6 +674,7 @@ fn spawn_queue_worker(state: AppState) {
                                     execution_core::ExecutionStatus::Succeeded
                                         | execution_core::ExecutionStatus::Failed
                                         | execution_core::ExecutionStatus::Cancelled
+                                        | execution_core::ExecutionStatus::WaitingApproval
                                 )
                             })
                             .unwrap_or(false)
@@ -1360,6 +1391,7 @@ pub fn router_with_all_stores(
         realtime_voice_sessions: crate::realtime_voice::RealtimeVoiceSessionStore::default(),
     };
     spawn_schedule_runner(state.clone());
+    spawn_wait_resume_runner(state.clone());
     spawn_execution_timeout_guard(state.clone());
     spawn_execution_bus_bridge(state.clone());
     spawn_cancellation_bridge(state.clone());
@@ -2791,6 +2823,10 @@ struct RetryExecutionBody {
     input_json: Option<String>,
     #[serde(default)]
     label: Option<String>,
+    /// When true, copy all `Succeeded` and `Skipped` node checkpoints from the
+    /// original execution so only failed/unreached nodes execute on retry.
+    #[serde(default)]
+    resume_from_checkpoint: bool,
 }
 
 #[derive(Debug, Deserialize)]

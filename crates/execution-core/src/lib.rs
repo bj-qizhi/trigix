@@ -123,11 +123,47 @@ pub struct ExecutionContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuspensionKind {
+    Approval,
+    WaitResume,
+    WaitDuration { waited_secs: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSuspension {
+    pub kind: SuspensionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionSuspension {
+    pub node_id: String,
+    pub kind: SuspensionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointMode {
+    /// Resume a suspended execution: reuse all prior terminal node results
+    /// (Succeeded, Skipped, and Failed, e.g. a rejected Approval routed to a
+    /// Catch node).
+    ResumeSuspended,
+    /// Incremental recovery of a failed/cancelled execution: reuse only
+    /// Succeeded and Skipped nodes and re-execute Failed and unreached nodes.
+    RetryFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeExecutionResult {
     pub status: NodeStatus,
     pub output_json: Option<String>,
     pub error: Option<String>,
     pub retry_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension: Option<NodeSuspension>,
 }
 
 impl NodeExecutionResult {
@@ -137,6 +173,7 @@ impl NodeExecutionResult {
             output_json: Some(output_json.into()),
             error: None,
             retry_count: 0,
+            suspension: None,
         }
     }
 
@@ -146,6 +183,17 @@ impl NodeExecutionResult {
             output_json: None,
             error: Some(error.into()),
             retry_count: 0,
+            suspension: None,
+        }
+    }
+
+    pub fn suspended(kind: SuspensionKind, resume_at: Option<u64>) -> Self {
+        Self {
+            status: NodeStatus::Running,
+            output_json: None,
+            error: None,
+            retry_count: 0,
+            suspension: Some(NodeSuspension { kind, resume_at }),
         }
     }
 }
@@ -155,6 +203,8 @@ pub struct ExecutionReport {
     pub execution_id: String,
     pub status: ExecutionStatus,
     pub node_results: Vec<NodeReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended: Option<ExecutionSuspension>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +307,32 @@ pub async fn run_workflow_with_progress_for_tenant(
     progress: &impl NodeProgressCallback,
     dry_run: bool,
 ) -> Result<ExecutionReport, RuntimeError> {
+    run_workflow_from_checkpoint(
+        tenant_id,
+        execution_id,
+        graph,
+        input_json,
+        executor,
+        progress,
+        dry_run,
+        &[],
+        CheckpointMode::ResumeSuspended,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_workflow_from_checkpoint(
+    tenant_id: impl Into<String>,
+    execution_id: impl Into<String>,
+    graph: &WorkflowGraph,
+    input_json: impl Into<String>,
+    executor: &impl NodeExecutor,
+    progress: &impl NodeProgressCallback,
+    dry_run: bool,
+    prior_results: &[NodeReport],
+    checkpoint_mode: CheckpointMode,
+) -> Result<ExecutionReport, RuntimeError> {
     let tenant_id = tenant_id.into();
     let tenant_id = if tenant_id.trim().is_empty() {
         current_tenant_id().unwrap_or_default()
@@ -265,7 +341,14 @@ pub async fn run_workflow_with_progress_for_tenant(
     };
     let execution_id = execution_id.into();
     let exec_start = Instant::now();
-    info!(tenant_id = %tenant_id, execution_id = %execution_id, dry_run, node_count = graph.nodes.len(), "workflow started");
+    info!(
+        tenant_id = %tenant_id,
+        execution_id = %execution_id,
+        dry_run,
+        node_count = graph.nodes.len(),
+        prior_checkpoints = prior_results.len(),
+        "workflow started"
+    );
     // Validate graph structure and acyclicity up front using the shared validator.
     graph
         .topological_levels()
@@ -313,7 +396,57 @@ pub async fn run_workflow_with_progress_for_tenant(
     let mut skipped: HashSet<String> = HashSet::new();
     let mut failed_nodes: HashSet<String> = HashSet::new();
     let mut condition_results: HashMap<String, bool> = HashMap::new();
+    let mut checkpointed: HashSet<String> = HashSet::new();
     let cancel_token = current_cancel_token();
+
+    // Replay persisted checkpoints into scheduler state so already-completed
+    // nodes are skipped without re-running their side effects.
+    for prior in prior_results {
+        let Some(node) = nodes_by_id.get(prior.node_id.as_str()) else {
+            continue;
+        };
+        let reuse = matches!(
+            (&prior.status, checkpoint_mode),
+            (NodeStatus::Succeeded | NodeStatus::Skipped, _)
+                | (NodeStatus::Failed, CheckpointMode::ResumeSuspended)
+        );
+        if !reuse {
+            continue;
+        }
+        if !checkpointed.insert(prior.node_id.clone()) {
+            continue;
+        }
+        match prior.status {
+            NodeStatus::Succeeded => {
+                if let Some(output) = &prior.output_json {
+                    if node.node_type == NodeType::Condition {
+                        if let Some(b) = serde_json::from_str::<serde_json::Value>(output)
+                            .ok()
+                            .and_then(|v| v.get("result").and_then(|r| r.as_bool()))
+                        {
+                            condition_results.insert(prior.node_id.clone(), b);
+                        }
+                    }
+                    context
+                        .node_outputs
+                        .insert(prior.node_id.clone(), output.clone());
+                }
+            }
+            NodeStatus::Skipped => {
+                skipped.insert(prior.node_id.clone());
+            }
+            NodeStatus::Failed => {
+                let error_msg = prior.error.as_deref().unwrap_or("unknown error");
+                context.node_outputs.insert(
+                    prior.node_id.clone(),
+                    serde_json::json!({ "error": error_msg, "failed": true }).to_string(),
+                );
+                failed_nodes.insert(prior.node_id.clone());
+            }
+            NodeStatus::Running => {}
+        }
+        node_results.push(prior.clone());
+    }
 
     // Seed the dynamic ready queue with all zero-in-degree nodes in deterministic order.
     let mut roots: Vec<&str> = remaining_deps
@@ -329,10 +462,11 @@ pub async fn run_workflow_with_progress_for_tenant(
         >,
     >;
     let mut in_flight: FuturesUnordered<NodeFuture<'_>> = FuturesUnordered::new();
+    let mut first_suspension: Option<ExecutionSuspension> = None;
 
     loop {
-        // Drain every node whose dependencies have all resolved: either cascade
-        // skips immediately or spawn its future onto the ready pool right away.
+        // Drain every node whose dependencies have all resolved: advance
+        // checkpoints, cascade skips, or launch onto the ready pool.
         while let Some(node_id) = ready_queue.pop_front() {
             if cancel_token
                 .as_ref()
@@ -344,7 +478,20 @@ pub async fn run_workflow_with_progress_for_tenant(
                     execution_id,
                     status: ExecutionStatus::Cancelled,
                     node_results,
+                    suspended: None,
                 });
+            }
+
+            if checkpointed.contains(node_id) {
+                for &target in outgoing.get(node_id).into_iter().flatten() {
+                    if let Some(deg) = remaining_deps.get_mut(target) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready_queue.push_back(target);
+                        }
+                    }
+                }
+                continue;
             }
 
             let node = nodes_by_id
@@ -450,6 +597,7 @@ pub async fn run_workflow_with_progress_for_tenant(
                         execution_id,
                         status: ExecutionStatus::Cancelled,
                         node_results,
+                        suspended: None,
                     });
                 }
                 completed = in_flight.next() => completed,
@@ -463,6 +611,26 @@ pub async fn run_workflow_with_progress_for_tenant(
         };
         let node_id = node.id.clone();
         let duration_ms = start.elapsed().as_millis() as u64;
+
+        // Durable suspension: park this branch without marking the node
+        // terminal or unlocking its downstream targets, while letting any
+        // already-active independent sibling branches finish and checkpoint.
+        if let Some(susp) = result.suspension.take() {
+            info!(
+                execution_id = %context.execution_id,
+                node_id = %node_id,
+                kind = ?susp.kind,
+                resume_at = ?susp.resume_at,
+                "node durably suspended"
+            );
+            first_suspension.get_or_insert(ExecutionSuspension {
+                node_id,
+                kind: susp.kind,
+                resume_at: susp.resume_at,
+            });
+            continue;
+        }
+
         info!(execution_id = %context.execution_id, node_id = %node_id, status = ?result.status, duration_ms, "node complete");
 
         if result.status == NodeStatus::Succeeded {
@@ -528,6 +696,7 @@ pub async fn run_workflow_with_progress_for_tenant(
                     execution_id,
                     status: ExecutionStatus::Failed,
                     node_results,
+                    suspended: None,
                 });
             }
         }
@@ -543,11 +712,27 @@ pub async fn run_workflow_with_progress_for_tenant(
         }
     }
 
+    if let Some(suspension) = first_suspension {
+        info!(
+            execution_id = %execution_id,
+            status = "waiting_approval",
+            node_id = %suspension.node_id,
+            "workflow durably suspended"
+        );
+        return Ok(ExecutionReport {
+            execution_id,
+            status: ExecutionStatus::WaitingApproval,
+            node_results,
+            suspended: Some(suspension),
+        });
+    }
+
     info!(execution_id = %execution_id, status = "succeeded", "workflow complete");
     Ok(ExecutionReport {
         execution_id,
         status: ExecutionStatus::Succeeded,
         node_results,
+        suspended: None,
     })
 }
 
@@ -1457,5 +1642,197 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "slow_sibling future must be dropped on fail-fast"
         );
+    }
+
+    #[tokio::test]
+    async fn durable_suspension_checkpoints_upstream_and_resumes_without_rerunning_prior_nodes() {
+        struct SuspendingExecutor {
+            executed: Mutex<Vec<String>>,
+        }
+
+        impl NodeExecutor for SuspendingExecutor {
+            fn execute<'a>(
+                &'a self,
+                node: &'a Node,
+                context: &'a ExecutionContext,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = NodeExecutionResult> + Send + 'a>>
+            {
+                self.executed.lock().unwrap().push(node.id.clone());
+                let id = node.id.clone();
+                let upstream_ok = context.node_outputs.contains_key("step1");
+                Box::pin(async move {
+                    if id == "approve" {
+                        NodeExecutionResult::suspended(SuspensionKind::Approval, None)
+                    } else if id == "after" {
+                        assert!(
+                            upstream_ok,
+                            "resumed node must see checkpointed step1 output"
+                        );
+                        NodeExecutionResult::succeeded(r#"{"done":true}"#)
+                    } else {
+                        NodeExecutionResult::succeeded(format!(r#"{{"node":"{id}"}}"#))
+                    }
+                })
+            }
+        }
+
+        let graph = WorkflowGraph {
+            workflow_version_id: "v1".to_string(),
+            nodes: vec![
+                Node {
+                    id: "step1".to_string(),
+                    node_type: NodeType::Transform,
+                    config: None,
+                },
+                Node {
+                    id: "approve".to_string(),
+                    node_type: NodeType::Approval,
+                    config: None,
+                },
+                Node {
+                    id: "after".to_string(),
+                    node_type: NodeType::Transform,
+                    config: None,
+                },
+            ],
+            edges: vec![
+                Edge {
+                    source: "step1".to_string(),
+                    target: "approve".to_string(),
+                    condition_label: None,
+                },
+                Edge {
+                    source: "approve".to_string(),
+                    target: "after".to_string(),
+                    condition_label: None,
+                },
+            ],
+            input_schema: vec![],
+            output_schema: vec![],
+        };
+
+        let first_exec = SuspendingExecutor {
+            executed: Mutex::new(Vec::new()),
+        };
+        let paused = run_workflow("exec-susp-1", &graph, "{}", &first_exec, false)
+            .await
+            .unwrap();
+        assert_eq!(paused.status, ExecutionStatus::WaitingApproval);
+        assert_eq!(
+            paused.suspended,
+            Some(ExecutionSuspension {
+                node_id: "approve".to_string(),
+                kind: SuspensionKind::Approval,
+                resume_at: None,
+            })
+        );
+        assert_eq!(paused.node_results.len(), 1);
+        assert_eq!(paused.node_results[0].node_id, "step1");
+
+        // Resume on a fresh executor instance (simulating process restart!) with
+        // step1's checkpoint + approve's resolved output.
+        let mut checkpoints = paused.node_results.clone();
+        checkpoints.push(NodeReport {
+            node_id: "approve".to_string(),
+            status: NodeStatus::Succeeded,
+            output_json: Some(r#"{"approved":true}"#.to_string()),
+            error: None,
+            duration_ms: 0,
+            started_at_ms: 0,
+            retry_count: 0,
+        });
+
+        let resumed_exec = SuspendingExecutor {
+            executed: Mutex::new(Vec::new()),
+        };
+        let finished = run_workflow_from_checkpoint(
+            "tenant-1",
+            "exec-susp-1",
+            &graph,
+            "{}",
+            &resumed_exec,
+            &NoopProgress,
+            false,
+            &checkpoints,
+            CheckpointMode::ResumeSuspended,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(finished.status, ExecutionStatus::Succeeded);
+        assert_eq!(
+            *resumed_exec.executed.lock().unwrap(),
+            vec!["after".to_string()],
+            "step1 and approve must not re-run on checkpoint resume"
+        );
+        assert_eq!(finished.node_results.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn retry_failed_checkpoint_mode_skips_succeeded_and_reruns_failed_nodes() {
+        let graph = WorkflowGraph {
+            workflow_version_id: "v1".to_string(),
+            nodes: vec![
+                Node {
+                    id: "expensive_ok".to_string(),
+                    node_type: NodeType::Agent,
+                    config: None,
+                },
+                Node {
+                    id: "flaky".to_string(),
+                    node_type: NodeType::Http,
+                    config: None,
+                },
+                Node {
+                    id: "final".to_string(),
+                    node_type: NodeType::Transform,
+                    config: None,
+                },
+            ],
+            edges: vec![
+                Edge {
+                    source: "expensive_ok".to_string(),
+                    target: "flaky".to_string(),
+                    condition_label: None,
+                },
+                Edge {
+                    source: "flaky".to_string(),
+                    target: "final".to_string(),
+                    condition_label: None,
+                },
+            ],
+            input_schema: vec![],
+            output_schema: vec![],
+        };
+
+        let first = FailingExecutor::new("flaky");
+        let failed = run_workflow("exec-cp-1", &graph, "{}", &first, false)
+            .await
+            .unwrap();
+        assert_eq!(failed.status, ExecutionStatus::Failed);
+
+        // Retry with CheckpointMode::RetryFailed — expensive_ok must be skipped,
+        // flaky and final must run!
+        let second = EchoExecutor::default();
+        let recovered = run_workflow_from_checkpoint(
+            "tenant-1",
+            "exec-cp-2",
+            &graph,
+            "{}",
+            &second,
+            &NoopProgress,
+            false,
+            &failed.node_results,
+            CheckpointMode::RetryFailed,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(recovered.status, ExecutionStatus::Succeeded);
+        assert_eq!(
+            *second.executed_nodes.lock().unwrap(),
+            vec!["flaky".to_string(), "final".to_string()]
+        );
+        assert_eq!(recovered.node_results.len(), 3);
     }
 }
