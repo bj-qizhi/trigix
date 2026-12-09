@@ -18,6 +18,18 @@ pub(super) fn streaming_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// True only when an older AI Runtime reports that the streaming endpoint
+/// itself does not exist (404/405/501), so falling back to the buffered
+/// endpoint is safe and cannot double-execute a running Agent loop or LLM call.
+pub(super) fn is_stream_unsupported_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::NOT_FOUND
+            | reqwest::StatusCode::METHOD_NOT_ALLOWED
+            | reqwest::StatusCode::NOT_IMPLEMENTED
+    )
+}
+
 /// Read an SSE response line by line, invoking `on_data` with each non-empty
 /// `data:` JSON payload (skipping `[DONE]`). All three providers below frame
 /// their stream as `data: {json}\n\n`, so the per-provider difference is only in

@@ -408,3 +408,71 @@ async def test_cancel_endpoint_cancels_active_agent_task_and_runs_cleanup(monkey
         assert agent_resp.status_code == 409
         assert cleaned["done"] is True
         assert ("tenant-cancel", "exec-ai-cancel-1") not in ai_main._active_execution_tasks
+
+
+async def test_openai_malformed_tool_json_feeds_error_back_instead_of_running_tool():
+    tool_invocations = {"count": 0}
+
+    async def _run_tool(inp):
+        tool_invocations["count"] += 1
+        return f"ran:{inp}"
+
+    tool = Tool(
+        name="calculator",
+        description="calc",
+        input_schema={"type": "object", "properties": {"expression": {"type": "string"}}},
+        run=_run_tool,
+    )
+
+    class _FakeCompletions:
+        def __init__(self):
+            self.calls = 0
+
+        def create(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                tc = SimpleNamespace(
+                    id="call_bad_1",
+                    function=SimpleNamespace(name="calculator", arguments="{not-valid-json"),
+                )
+                msg = SimpleNamespace(content="", tool_calls=[tc])
+            else:
+                # Verify the tool error was fed back to the model
+                tool_msgs = [m for m in kwargs["messages"] if m.get("role") == "tool"]
+                assert tool_msgs and "invalid JSON arguments" in tool_msgs[-1]["content"]
+                msg = SimpleNamespace(content="fixed answer", tool_calls=[])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=msg)],
+                usage=SimpleNamespace(prompt_tokens=5, completion_tokens=3),
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    llm = OpenAICompatLLM(fake_client, "gpt-4o", 256)
+
+    result = await run_agent_loop(llm, "sys", "compute", [tool], max_iterations=3)
+    assert result.output == "fixed answer"
+    assert result.stop_reason == "end_turn"
+    assert tool_invocations["count"] == 0, "tool must not execute with silently coerced {}"
+    assert "invalid JSON arguments" in result.steps[0]["output"]
+
+
+async def test_max_iterations_sets_structured_stop_reason_and_truncated_flag():
+    import json
+    from app.main import _assemble_output
+
+    loop_call = LLMResponse(
+        text=None,
+        tool_calls=[ToolCall(id="c1", name="calculator", input={"expression": "1+1"})],
+        assistant_content=[
+            {"type": "tool_use", "id": "c1", "name": "calculator", "input": {"expression": "1+1"}}
+        ],
+        usage={"input_tokens": 1, "output_tokens": 1},
+    )
+    llm = FakeLLM([loop_call, loop_call])
+    tools = build_tools(["calculator"])
+
+    result = await run_agent_loop(llm, "sys", "loop", tools, max_iterations=2)
+    assert result.stop_reason == "max_iterations"
+    assembled = json.loads(_assemble_output(result))
+    assert assembled["_agent_stop_reason"] == "max_iterations"
+    assert assembled["_agent_truncated"] is True

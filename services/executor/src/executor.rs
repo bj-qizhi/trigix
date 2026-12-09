@@ -1175,17 +1175,34 @@ async fn execute_agent(
         node_outputs: context.node_outputs.clone(),
     };
 
-    // When someone is watching, stream the agent's tokens live. Any streaming
-    // problem (transport, non-2xx, truncated stream) falls through to the
-    // buffered endpoint below — unless the execution was cancelled, in which
-    // case we must abort immediately rather than firing a second AI call.
+    // When someone is watching, stream the agent's tokens live. Only fall back
+    // to the buffered endpoint when the streaming route itself is unsupported
+    // (404/405/501) on a legacy AI Runtime — never re-invoke `/v1/nodes/agent`
+    // after `/v1/nodes/agent/stream` accepted the request, which would risk
+    // executing non-idempotent Agent tools twice.
     if nodes_stream::streaming_enabled() {
         let stream_endpoint = format!("{}/v1/nodes/agent/stream", base_url.trim_end_matches('/'));
-        if let Ok(response) = client.post(&stream_endpoint).json(&request).send().await {
-            if response.status().is_success() {
-                if let Ok(output_json) = nodes_stream::stream_agent(response, &node.id).await {
-                    return NodeExecutionResult::succeeded(output_json);
-                }
+        match client.post(&stream_endpoint).json(&request).send().await {
+            Ok(response) if response.status().is_success() => {
+                return match nodes_stream::stream_agent(response, &node.id).await {
+                    Ok(output_json) => NodeExecutionResult::succeeded(output_json),
+                    Err(err) => err,
+                };
+            }
+            Ok(response) if nodes_stream::is_stream_unsupported_status(response.status()) => {
+                // Legacy AI Runtime without streaming endpoint: safe fallback below.
+            }
+            Ok(response) => {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                return NodeExecutionResult::failed(format!(
+                    "AI Runtime stream returned {status}: {body}"
+                ));
+            }
+            Err(e) => {
+                return NodeExecutionResult::failed(format!(
+                    "Failed to reach AI Runtime stream: {e}"
+                ));
             }
         }
         if execution_core::is_cancelled() {

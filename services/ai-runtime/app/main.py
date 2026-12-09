@@ -159,6 +159,10 @@ def _assemble_output(result) -> str:
     if isinstance(parsed, dict):
         parsed.setdefault("_agent_usage", result.usage)
         parsed.setdefault("_agent_steps", result.steps)
+        stop_reason = getattr(result, "stop_reason", "end_turn")
+        parsed.setdefault("_agent_stop_reason", stop_reason)
+        if stop_reason == "max_iterations":
+            parsed.setdefault("_agent_truncated", True)
     return json.dumps(parsed)
 
 
@@ -213,6 +217,7 @@ async def run_agent_node_stream(request: AgentNodeRequest) -> StreamingResponse:
 
     async def gen():
         try:
+            yield f"data: {json.dumps({'started': True})}\n\n"
             while True:
                 item = await queue.get()
                 yield f"data: {json.dumps(item)}\n\n"
@@ -354,13 +359,16 @@ async def rag_generate_stream(req: RagGenerateRequest) -> StreamingResponse:
 
     async def gen():
         try:
+            yield f"data: {json.dumps({'started': True})}\n\n"
             while True:
                 item = await queue.get()
                 yield f"data: {json.dumps(item)}\n\n"
                 if "done" in item or "error" in item:
                     break
         finally:
-            task.cancel()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 

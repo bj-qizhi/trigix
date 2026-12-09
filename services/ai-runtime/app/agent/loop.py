@@ -53,6 +53,7 @@ class ToolCall:
     id: str
     name: str
     input: dict
+    parse_error: str | None = None
 
 
 @dataclass
@@ -82,6 +83,8 @@ class AgentResult:
     steps: list = field(default_factory=list)
     # Token usage summed across every model turn in the loop.
     usage: dict = field(default_factory=lambda: {"input_tokens": 0, "output_tokens": 0})
+    # "end_turn" on normal completion, or "max_iterations" when step budget is exhausted.
+    stop_reason: str = "end_turn"
 
 
 async def run_agent_loop(
@@ -123,6 +126,8 @@ async def run_agent_loop(
             messages.append({"role": "assistant", "content": resp.assistant_content})
 
             async def _run_one(call: ToolCall) -> str:
+                if call.parse_error:
+                    return f"error: {call.parse_error}"
                 tool = tool_map.get(call.name)
                 if tool is None:
                     return f"error: unknown tool '{call.name}'"
@@ -147,6 +152,7 @@ async def run_agent_loop(
             output="(agent reached the maximum number of steps without a final answer)",
             steps=steps,
             usage=usage,
+            stop_reason="max_iterations",
         )
     finally:
         await _cleanup()
@@ -400,11 +406,33 @@ class OpenAICompatLLM:
         if text:
             assistant_content.append({"type": "text", "text": text})
         for call_id, call_name, args in raw_calls:
-            try:
-                parsed = json.loads(args) if isinstance(args, str) and args else (args or {})
-            except json.JSONDecodeError:
+            parse_error: str | None = None
+            if isinstance(args, str) and args:
+                try:
+                    decoded = json.loads(args)
+                except json.JSONDecodeError as exc:
+                    decoded = {}
+                    parse_error = f"invalid JSON arguments for tool '{call_name}': {exc}"
+                if parse_error is None and not isinstance(decoded, dict):
+                    parse_error = (
+                        f"tool '{call_name}' arguments must be a JSON object, "
+                        f"got {type(decoded).__name__}"
+                    )
+                    decoded = {}
+                parsed = decoded
+            elif isinstance(args, dict):
+                parsed = args
+            elif not args:
                 parsed = {}
-            tool_calls.append(ToolCall(id=call_id, name=call_name, input=parsed))
+            else:
+                parsed = {}
+                parse_error = (
+                    f"tool '{call_name}' arguments must be a JSON object, "
+                    f"got {type(args).__name__}"
+                )
+            tool_calls.append(
+                ToolCall(id=call_id, name=call_name, input=parsed, parse_error=parse_error)
+            )
             assistant_content.append(
                 {"type": "tool_use", "id": call_id, "name": call_name, "input": parsed}
             )
