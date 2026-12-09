@@ -38,28 +38,17 @@ async fn start_execution_from_workflow_version(
         return Err(WorkflowError::DraftVersion.into());
     }
     let env_set = request.env_set.as_deref().unwrap_or(DEFAULT_SET);
-    let graph = resolve_graph_credentials(
-        workflow_version.graph,
-        &state.credential_store,
-        &state.env_store,
-        &request.tenant_id,
-        env_set,
-    )
-    .await;
-    let graph = inject_sub_workflow_graphs(
-        graph,
-        &state.workflow_service,
-        &state.credential_store,
-        &request.tenant_id,
-    )
-    .await;
+    let persisted_graph = strip_injected_sub_graphs(workflow_version.graph);
+    let runtime_graph =
+        prepare_runtime_graph(&persisted_graph, &state, &request.tenant_id, env_set).await;
     let record = state
         .execution_service
         .start(StartExecutionRequest {
             tenant_id: request.tenant_id,
             workflow_id: workflow_version.workflow_id,
             workflow_version_id: workflow_version.id,
-            graph,
+            graph: persisted_graph,
+            runtime_graph: Some(runtime_graph),
             input_json: request.input_json,
             label: request.label,
             callback_url: request.callback_url,
@@ -123,21 +112,9 @@ async fn start_execution_from_workflow(
         .get_version(&request.tenant_id, &workflow_version_id)
         .await?;
     let env_set = request.env_set.as_deref().unwrap_or(DEFAULT_SET);
-    let graph = resolve_graph_credentials(
-        workflow_version.graph,
-        &state.credential_store,
-        &state.env_store,
-        &request.tenant_id,
-        env_set,
-    )
-    .await;
-    let graph = inject_sub_workflow_graphs(
-        graph,
-        &state.workflow_service,
-        &state.credential_store,
-        &request.tenant_id,
-    )
-    .await;
+    let persisted_graph = strip_injected_sub_graphs(workflow_version.graph);
+    let runtime_graph =
+        prepare_runtime_graph(&persisted_graph, &state, &request.tenant_id, env_set).await;
     let tenant_id = request.tenant_id.clone();
     let tenant_running = state
         .execution_service
@@ -191,7 +168,8 @@ async fn start_execution_from_workflow(
             tenant_id: request.tenant_id,
             workflow_id: workflow.id,
             workflow_version_id: workflow_version.id,
-            graph,
+            graph: persisted_graph,
+            runtime_graph: Some(runtime_graph),
             input_json: request.input_json,
             label: request.label,
             callback_url: request.callback_url,

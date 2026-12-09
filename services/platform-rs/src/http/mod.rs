@@ -307,21 +307,17 @@ fn spawn_schedule_runner(state: AppState) {
                 else {
                     continue;
                 };
-                let graph = resolve_graph_credentials(
-                    version.graph,
-                    &state.credential_store,
-                    &state.env_store,
-                    &entry.tenant_id,
-                    DEFAULT_SET,
-                )
-                .await;
+                let runtime_graph =
+                    prepare_runtime_graph(&version.graph, &state, &entry.tenant_id, DEFAULT_SET)
+                        .await;
                 let _ = state
                     .execution_service
                     .start(StartExecutionRequest {
                         tenant_id: entry.tenant_id,
                         workflow_id: entry.workflow_id,
                         workflow_version_id: entry.workflow_version_id,
-                        graph,
+                        graph: version.graph,
+                        runtime_graph: Some(runtime_graph),
                         input_json: "{}".to_string(),
                         label: None,
                         callback_url: None,
@@ -583,7 +579,7 @@ fn spawn_queue_worker(state: AppState) {
                     crate::execution::ExecutionRecord,
                 >(&job_json)
                 {
-                    Ok(record) => {
+                    Ok(mut record) => {
                         // A worker can finish just before its stale pending entry
                         // is reclaimed. Terminal records make queue delivery
                         // idempotent and prevent external nodes running twice.
@@ -605,6 +601,16 @@ fn spawn_queue_worker(state: AppState) {
                             state.cache.xack(stream, group, &msg_id).await;
                             continue;
                         }
+                        // Queued jobs store only the unresolved graph so plaintext
+                        // credentials never sit in Redis Streams. Resolve credentials,
+                        // environment variables, and sub-workflows right before dispatch.
+                        record.graph = prepare_runtime_graph(
+                            &record.graph,
+                            &state,
+                            &record.tenant_id,
+                            DEFAULT_SET,
+                        )
+                        .await;
                         let inline = crate::execution::InlineExecutorClient::new(
                             state.execution_service.store().clone(),
                             Arc::clone(&state.approval_gate),
@@ -1475,6 +1481,56 @@ struct BatchStartBody {
     requests: Vec<StartExecutionRequest>,
 }
 
+const MAX_SUB_WORKFLOW_DEPTH: usize = 8;
+
+/// Remove any caller-supplied `_graph` injection on `SubWorkflow` / `ForEach`
+/// nodes before persisting or preparing a runtime graph.
+pub(super) fn strip_injected_sub_graphs(
+    mut graph: workflow_core::WorkflowGraph,
+) -> workflow_core::WorkflowGraph {
+    for node in &mut graph.nodes {
+        if matches!(
+            node.node_type,
+            workflow_core::NodeType::SubWorkflow | workflow_core::NodeType::ForEach
+        ) {
+            if let Some(obj) = node.config.as_mut().and_then(|c| c.as_object_mut()) {
+                obj.remove("_graph");
+            }
+        }
+    }
+    graph
+}
+
+/// Prepare a transient runtime-only graph with credentials, environment
+/// variables, and nested sub-workflow graphs resolved. The returned graph must
+/// never be persisted in `af_executions.graph_json`, enqueued in Redis, or
+/// returned in API responses.
+pub(super) async fn prepare_runtime_graph(
+    graph: &workflow_core::WorkflowGraph,
+    state: &AppState,
+    tenant_id: &str,
+    env_set: &str,
+) -> workflow_core::WorkflowGraph {
+    let clean = strip_injected_sub_graphs(graph.clone());
+    let resolved = resolve_graph_credentials(
+        clean,
+        &state.credential_store,
+        &state.env_store,
+        tenant_id,
+        env_set,
+    )
+    .await;
+    inject_sub_workflow_graphs(
+        resolved,
+        &state.workflow_service,
+        &state.credential_store,
+        &state.env_store,
+        tenant_id,
+        env_set,
+    )
+    .await
+}
+
 async fn resolve_graph_credentials(
     mut graph: workflow_core::WorkflowGraph,
     cred_store: &PlatformCredentialStore,
@@ -1492,61 +1548,116 @@ async fn resolve_graph_credentials(
     graph
 }
 
-/// For each SubWorkflow node in the graph, resolve the target workflow's published version graph
-/// and inject it as `_graph` in the node config so the executor can run it inline.
+/// For each SubWorkflow / ForEach node in the graph, resolve the target
+/// workflow's published version graph (including credentials, real tenant
+/// environment variables, and bounded nested sub-workflows with cycle
+/// protection) and inject it as `_graph` for transient runtime execution.
 async fn inject_sub_workflow_graphs(
-    mut graph: workflow_core::WorkflowGraph,
+    graph: workflow_core::WorkflowGraph,
     workflow_service: &PlatformWorkflowService,
     credential_store: &PlatformCredentialStore,
+    env_store: &PlatformEnvVarStore,
     tenant_id: &str,
+    env_set: &str,
 ) -> workflow_core::WorkflowGraph {
-    let env_store = PlatformEnvVarStore::default();
-    for node in &mut graph.nodes {
-        if node.node_type != workflow_core::NodeType::SubWorkflow
-            && node.node_type != workflow_core::NodeType::ForEach
-        {
-            continue;
-        }
-        let config = match node.config.as_mut() {
-            Some(c) => c,
-            None => continue,
-        };
-        let workflow_id = match config
-            .get("workflow_id")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned)
-        {
-            Some(id) => id,
-            None => continue,
-        };
+    let mut visited = std::collections::HashSet::new();
+    inject_sub_workflow_graphs_inner(
+        graph,
+        workflow_service,
+        credential_store,
+        env_store,
+        tenant_id,
+        env_set,
+        0,
+        &mut visited,
+    )
+    .await
+}
 
-        let Ok(workflow) = workflow_service.get_workflow(tenant_id, &workflow_id).await else {
-            continue;
-        };
-        let Some(version_id) = workflow.latest_version_id else {
-            continue;
-        };
-        let Ok(version) = workflow_service.get_version(tenant_id, &version_id).await else {
-            continue;
-        };
-
-        let sub_graph = resolve_graph_credentials(
-            version.graph,
-            credential_store,
-            &env_store,
-            tenant_id,
-            DEFAULT_SET,
-        )
-        .await;
-        let sub_graph_json = match serde_json::to_value(&sub_graph) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if let Some(obj) = config.as_object_mut() {
-            obj.insert("_graph".to_string(), sub_graph_json);
+#[allow(clippy::too_many_arguments)]
+fn inject_sub_workflow_graphs_inner<'a>(
+    mut graph: workflow_core::WorkflowGraph,
+    workflow_service: &'a PlatformWorkflowService,
+    credential_store: &'a PlatformCredentialStore,
+    env_store: &'a PlatformEnvVarStore,
+    tenant_id: &'a str,
+    env_set: &'a str,
+    depth: usize,
+    visited: &'a mut std::collections::HashSet<String>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = workflow_core::WorkflowGraph> + Send + 'a>>
+{
+    Box::pin(async move {
+        if depth >= MAX_SUB_WORKFLOW_DEPTH {
+            return graph;
         }
-    }
-    graph
+        for node in &mut graph.nodes {
+            if node.node_type != workflow_core::NodeType::SubWorkflow
+                && node.node_type != workflow_core::NodeType::ForEach
+            {
+                continue;
+            }
+            let config = match node.config.as_mut() {
+                Some(c) => c,
+                None => continue,
+            };
+            let workflow_id = match config
+                .get("workflow_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+            {
+                Some(id) if !id.is_empty() => id,
+                _ => continue,
+            };
+
+            if !visited.insert(workflow_id.clone()) {
+                // Prevent infinite recursion on cyclic sub-workflow references.
+                continue;
+            }
+
+            let expanded = async {
+                let workflow = workflow_service
+                    .get_workflow(tenant_id, &workflow_id)
+                    .await
+                    .ok()?;
+                let version_id = workflow.latest_version_id?;
+                let version = workflow_service
+                    .get_version(tenant_id, &version_id)
+                    .await
+                    .ok()?;
+                let clean = strip_injected_sub_graphs(version.graph);
+                let resolved = resolve_graph_credentials(
+                    clean,
+                    credential_store,
+                    env_store,
+                    tenant_id,
+                    env_set,
+                )
+                .await;
+                let nested = inject_sub_workflow_graphs_inner(
+                    resolved,
+                    workflow_service,
+                    credential_store,
+                    env_store,
+                    tenant_id,
+                    env_set,
+                    depth + 1,
+                    visited,
+                )
+                .await;
+                serde_json::to_value(&nested).ok()
+            }
+            .await;
+
+            visited.remove(&workflow_id);
+
+            if let Some(sub_graph_json) = expanded {
+                if let Some(obj) = config.as_object_mut() {
+                    obj.insert("_graph".to_string(), sub_graph_json);
+                }
+            }
+        }
+        graph
+    })
 }
 
 #[derive(Debug, Deserialize)]

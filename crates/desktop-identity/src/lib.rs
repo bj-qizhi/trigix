@@ -4,7 +4,6 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
-use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 
 const SIGNING_KEY_BYTES: usize = 32;
@@ -57,7 +56,10 @@ impl DeviceIdentity {
         match store.load()? {
             Some(encoded) => Self::from_encoded_secret(&encoded),
             None => {
-                let signing_key = SigningKey::generate(&mut OsRng);
+                let mut secret_bytes = [0u8; SIGNING_KEY_BYTES];
+                getrandom::fill(&mut secret_bytes)
+                    .map_err(|err| IdentityError::Store(format!("os rng error: {err}")))?;
+                let signing_key = SigningKey::from_bytes(&secret_bytes);
                 let encoded = URL_SAFE_NO_PAD.encode(signing_key.to_bytes());
                 store.store(&encoded)?;
                 Ok(Self { signing_key })

@@ -22,7 +22,14 @@ pub struct StartExecutionRequest {
     pub tenant_id: String,
     pub workflow_id: String,
     pub workflow_version_id: String,
+    /// Unresolved workflow graph persisted in `af_executions.graph_json` and
+    /// returned by API responses. Must never contain resolved credential
+    /// plaintext or injected sub-workflow `_graph` payloads.
     pub graph: WorkflowGraph,
+    /// Transient runtime-resolved graph (credentials, env vars, sub-workflows)
+    /// handed only to in-memory/HTTP executors and never persisted or serialized.
+    #[serde(skip)]
+    pub runtime_graph: Option<WorkflowGraph>,
     pub input_json: String,
     pub label: Option<String>,
     pub callback_url: Option<String>,
@@ -242,6 +249,13 @@ pub trait ExecutorClient: Clone + Send + Sync + 'static {
     ) -> impl std::future::Future<Output = Result<(), ExecutionError>> + Send {
         async { Ok(()) }
     }
+
+    /// When true (e.g. Redis Streams queue), `start` persists the job externally
+    /// and must receive only the unresolved graph so credential plaintext is
+    /// never written to queues or dead-letter streams.
+    fn persists_job_externally(&self) -> bool {
+        false
+    }
 }
 
 pub struct ExecutionService<S, E> {
@@ -271,25 +285,31 @@ where
 
     pub async fn start(
         &self,
-        request: StartExecutionRequest,
+        mut request: StartExecutionRequest,
     ) -> Result<ExecutionRecord, ExecutionError> {
         validate_start_request(&request)?;
+        let runtime_graph = request.runtime_graph.take();
         let record = self.store.create(request).await?;
 
         let executor = self.executor.clone();
         let store = self.store.clone();
-        let record_clone = record.clone();
+        let mut exec_record = record.clone();
+        if !executor.persists_job_externally() {
+            if let Some(resolved) = runtime_graph {
+                exec_record.graph = resolved;
+            }
+        }
         let active = std::sync::Arc::clone(&self.active);
         let active_key = key(&record.tenant_id, &record.id);
         let cleanup_key = active_key.clone();
         let (start_tx, start_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
             let _ = start_rx.await;
-            if executor.start(&record_clone).await.is_err() {
+            if executor.start(&exec_record).await.is_err() {
                 let _ = store
                     .fail(
-                        &record_clone.tenant_id,
-                        &record_clone.id,
+                        &exec_record.tenant_id,
+                        &exec_record.id,
                         "Execution failed".to_string(),
                     )
                     .await;
@@ -1378,6 +1398,10 @@ impl ExecutorClient for QueueExecutorClient {
             .ok_or(ExecutionError::ExecutorUnavailable)?;
         Ok(())
     }
+
+    fn persists_job_externally(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -1443,6 +1467,10 @@ impl ExecutorClient for PlatformExecutorClient {
             Self::Noop(client) => client.cancel(tenant_id, execution_id).await,
             Self::Queue(client) => client.cancel(tenant_id, execution_id).await,
         }
+    }
+
+    fn persists_job_externally(&self) -> bool {
+        matches!(self, Self::Queue(_))
     }
 }
 
@@ -2912,6 +2940,7 @@ mod tests {
                 input_schema: vec![],
                 output_schema: vec![],
             },
+            runtime_graph: None,
             input_json: r#"{"customer":"Alice"}"#.to_string(),
             label: None,
             callback_url: None,
@@ -3141,6 +3170,7 @@ mod tests {
                 input_schema: vec![],
                 output_schema: vec![],
             },
+            runtime_graph: None,
             input_json: "{\"lead_id\":\"lead-1\"}".to_string(),
             label: None,
             callback_url: None,

@@ -61,7 +61,9 @@ pub(super) async fn execute_mysql(node: &Node, context: &ExecutionContext) -> No
 
     let trimmed = query_str.trim().to_ascii_uppercase();
     let is_select = trimmed.starts_with("SELECT") || trimmed.starts_with("WITH");
-    let mut bound_query = sqlx::query(&query_str);
+    // `prepare_sql_query` rejects `{{...}}` template interpolation so the SQL
+    // text is static workflow configuration and runtime values are bound via `params`.
+    let mut bound_query = sqlx::query(sqlx::AssertSqlSafe(query_str));
     for param in params {
         bound_query = bind_mysql_param(bound_query, param);
     }

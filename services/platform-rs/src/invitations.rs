@@ -170,7 +170,8 @@ impl From<InvitationRow> for Invitation {
     }
 }
 
-const COLS: &str = "id, email, token, role, tenant_id, created_at, expires_at, used_at";
+const SELECT_BY_TOKEN: &str = "SELECT id, email, token, role, tenant_id, created_at, expires_at, used_at FROM af_invitations WHERE token = $1";
+const SELECT_BY_TENANT: &str = "SELECT id, email, token, role, tenant_id, created_at, expires_at, used_at FROM af_invitations WHERE tenant_id = $1 ORDER BY created_at DESC";
 
 impl InviteStore for PostgresInviteStore {
     fn create(&self, email: &str, role: &str, tenant_id: &str, expires_hours: u64) -> Invitation {
@@ -205,15 +206,13 @@ impl InviteStore for PostgresInviteStore {
         let token = token.to_owned();
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
-                sqlx::query_as::<_, InvitationRow>(&format!(
-                    "SELECT {COLS} FROM af_invitations WHERE token = $1"
-                ))
-                .bind(&token)
-                .fetch_optional(&pool)
-                .await
-                .ok()
-                .flatten()
-                .map(Invitation::from)
+                sqlx::query_as::<_, InvitationRow>(SELECT_BY_TOKEN)
+                    .bind(&token)
+                    .fetch_optional(&pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(Invitation::from)
             })
         })
     }
@@ -250,10 +249,14 @@ impl InviteStore for PostgresInviteStore {
         let tenant_id = tenant_id.to_owned();
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
-                sqlx::query_as::<_, InvitationRow>(
-                    &format!("SELECT {COLS} FROM af_invitations WHERE tenant_id = $1 ORDER BY created_at DESC")
-                ).bind(&tenant_id).fetch_all(&pool).await.unwrap_or_default()
-                .into_iter().map(Invitation::from).collect()
+                sqlx::query_as::<_, InvitationRow>(SELECT_BY_TENANT)
+                    .bind(&tenant_id)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(Invitation::from)
+                    .collect()
             })
         })
     }
