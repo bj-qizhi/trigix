@@ -281,7 +281,11 @@ mod tests {
         // Helper: does a row with this id still exist in `table`?
         async fn exists(pool: &PgPool, table: &str, id: &str) -> bool {
             let sql = format!("SELECT count(*) AS c FROM {table} WHERE id = $1");
-            let row = sqlx::query(&sql).bind(id).fetch_one(pool).await.unwrap();
+            let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
             row.get::<i64, _>("c") > 0
         }
 
@@ -314,7 +318,7 @@ mod tests {
             ("af_webhook_deliveries", "whd"),
         ] {
             let sql = format!("DELETE FROM {table} WHERE id LIKE $1");
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(format!("{p}-{kind}-%"))
                 .execute(&pool)
                 .await

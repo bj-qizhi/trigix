@@ -1380,7 +1380,9 @@ async fn execute_database(node: &Node, context: &ExecutionContext) -> NodeExecut
         || trimmed.starts_with("WITH")
         || trimmed.contains(" RETURNING ");
 
-    let mut bound_query = sqlx::query(&query_str);
+    // `prepare_sql_query` rejects `{{...}}` template interpolation so the SQL
+    // text is static workflow configuration and runtime values are bound via `params`.
+    let mut bound_query = sqlx::query(sqlx::AssertSqlSafe(query_str));
     for param in params {
         bound_query = bind_pg_param(bound_query, param);
     }

@@ -663,13 +663,26 @@ impl PostgresDevicePairingStore {
         column: &str,
         value: &str,
     ) -> Result<PairingSession, PairingError> {
-        let sql = format!(
-            r#"SELECT id, pairing_code, claim_secret_hash, pending_credential_ciphertext,
-                      credential_id, device_json, device_public_key, tenant_id, approved_by,
-                      status, attempt_count, EXTRACT(EPOCH FROM expires_at)::BIGINT AS expires_at
-               FROM af_desktop_pairing_sessions WHERE {column} = $1 FOR UPDATE"#
-        );
-        let row: Option<PairingSessionRow> = sqlx::query_as(&sql)
+        let sql: &'static str = match column {
+            "pairing_code" => {
+                r#"SELECT id, pairing_code, claim_secret_hash, pending_credential_ciphertext,
+                          credential_id, device_json, device_public_key, tenant_id, approved_by,
+                          status, attempt_count, EXTRACT(EPOCH FROM expires_at)::BIGINT AS expires_at
+                   FROM af_desktop_pairing_sessions WHERE pairing_code = $1 FOR UPDATE"#
+            }
+            "id" => {
+                r#"SELECT id, pairing_code, claim_secret_hash, pending_credential_ciphertext,
+                          credential_id, device_json, device_public_key, tenant_id, approved_by,
+                          status, attempt_count, EXTRACT(EPOCH FROM expires_at)::BIGINT AS expires_at
+                   FROM af_desktop_pairing_sessions WHERE id = $1 FOR UPDATE"#
+            }
+            other => {
+                return Err(PairingError::Store(format!(
+                    "unsupported session lookup column: {other}"
+                )));
+            }
+        };
+        let row: Option<PairingSessionRow> = sqlx::query_as(sql)
             .bind(value)
             .fetch_optional(&mut **tx)
             .await
