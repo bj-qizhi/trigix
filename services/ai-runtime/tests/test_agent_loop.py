@@ -308,3 +308,103 @@ async def test_anthropic_caches_tools_when_no_system():
 
     assert "system" not in client.captured
     assert client.captured["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+async def test_cancelled_agent_loop_still_runs_tool_cleanup():
+    started = asyncio.Event()
+    cleaned = {"done": False}
+
+    class _SlowLLM:
+        async def respond(self, system, messages, tool_schemas, on_text_delta=None):
+            started.set()
+            await asyncio.sleep(30)
+            return LLMResponse(text="never", tool_calls=[], assistant_content=[])
+
+    async def _cleanup():
+        cleaned["done"] = True
+
+    tool = Tool(
+        name="browser",
+        description="fake",
+        input_schema={"type": "object", "properties": {}},
+        run=lambda _inp: asyncio.sleep(0, result="ok"),
+        cleanup=_cleanup,
+    )
+
+    task = asyncio.create_task(
+        run_agent_loop(_SlowLLM(), "sys", "hi", [tool], max_iterations=2)
+    )
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cleaned["done"] is True
+
+
+async def test_cancel_endpoint_cancels_active_agent_task_and_runs_cleanup(monkeypatch):
+    import httpx
+    from app import main as ai_main
+
+    started = asyncio.Event()
+    cleaned = {"done": False}
+
+    class _SlowLLM:
+        async def respond(self, system, messages, tool_schemas, on_text_delta=None):
+            started.set()
+            await asyncio.sleep(30)
+            return LLMResponse(text="never", tool_calls=[], assistant_content=[])
+
+    async def _cleanup():
+        cleaned["done"] = True
+
+    async def _fake_prepare(_req):
+        tool = Tool(
+            name="browser",
+            description="fake",
+            input_schema={"type": "object", "properties": {}},
+            run=lambda _inp: asyncio.sleep(0, result="ok"),
+            cleanup=_cleanup,
+        )
+        return _SlowLLM(), "sys", "hi", [tool], 2
+
+    monkeypatch.setattr(ai_main, "_prepare_agent", _fake_prepare)
+
+    transport = httpx.ASGITransport(app=ai_main.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        req_task = asyncio.create_task(
+            client.post(
+                "/v1/nodes/agent",
+                json={
+                    "tenant_id": "tenant-cancel",
+                    "execution_id": "exec-ai-cancel-1",
+                    "node_id": "agent-1",
+                    "node_config": {},
+                    "input_json": "{}",
+                },
+            )
+        )
+        await started.wait()
+
+        # Missing tenant header fails closed
+        unauth = await client.delete("/v1/executions/exec-ai-cancel-1")
+        assert unauth.status_code == 401
+
+        # Wrong tenant cannot cancel
+        wrong_tenant = await client.delete(
+            "/v1/executions/exec-ai-cancel-1",
+            headers={"x-trigix-tenant-id": "tenant-other"},
+        )
+        assert wrong_tenant.status_code == 404
+
+        # Matching tenant cancels active execution
+        cancelled = await client.delete(
+            "/v1/executions/exec-ai-cancel-1",
+            headers={"x-trigix-tenant-id": "tenant-cancel"},
+        )
+        assert cancelled.status_code == 204
+
+        agent_resp = await req_task
+        assert agent_resp.status_code == 409
+        assert cleaned["done"] is True
+        assert ("tenant-cancel", "exec-ai-cancel-1") not in ai_main._active_execution_tasks

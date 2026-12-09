@@ -108,46 +108,48 @@ async def run_agent_loop(
         usage["input_tokens"] += int(turn.get("input_tokens", 0) or 0)
         usage["output_tokens"] += int(turn.get("output_tokens", 0) or 0)
 
-    async def _finish(result: AgentResult) -> AgentResult:
+    async def _cleanup() -> None:
         cleanups = [tool.cleanup for tool in tools if tool.cleanup is not None]
         if cleanups:
             await asyncio.gather(*(cleanup() for cleanup in cleanups), return_exceptions=True)
-        return result
 
-    for _ in range(max(1, max_iterations)):
-        resp = await llm.respond(system, messages, schemas, on_text_delta=on_text_delta)
-        _accumulate(resp.usage)
-        if not resp.tool_calls:
-            return await _finish(AgentResult(output=resp.text or "", steps=steps, usage=usage))
+    try:
+        for _ in range(max(1, max_iterations)):
+            resp = await llm.respond(system, messages, schemas, on_text_delta=on_text_delta)
+            _accumulate(resp.usage)
+            if not resp.tool_calls:
+                return AgentResult(output=resp.text or "", steps=steps, usage=usage)
 
-        messages.append({"role": "assistant", "content": resp.assistant_content})
+            messages.append({"role": "assistant", "content": resp.assistant_content})
 
-        async def _run_one(call: ToolCall) -> str:
-            tool = tool_map.get(call.name)
-            if tool is None:
-                return f"error: unknown tool '{call.name}'"
-            try:
-                return await tool.run(call.input)
-            except Exception as exc:  # surface tool errors back to the model
-                return f"error: {exc}"
+            async def _run_one(call: ToolCall) -> str:
+                tool = tool_map.get(call.name)
+                if tool is None:
+                    return f"error: unknown tool '{call.name}'"
+                try:
+                    return await tool.run(call.input)
+                except Exception as exc:  # surface tool errors back to the model
+                    return f"error: {exc}"
 
-        # A turn may request several tools at once; run them concurrently
-        # (gather preserves order) instead of awaiting each in sequence.
-        outputs = await asyncio.gather(*(_run_one(c) for c in resp.tool_calls))
+            # A turn may request several tools at once; run them concurrently
+            # (gather preserves order) instead of awaiting each in sequence.
+            outputs = await asyncio.gather(*(_run_one(c) for c in resp.tool_calls))
 
-        results = []
-        for call, content in zip(resp.tool_calls, outputs):
-            steps.append({"tool": call.name, "input": call.input, "output": content})
-            results.append(
-                {"type": "tool_result", "tool_use_id": call.id, "content": content}
-            )
-        messages.append({"role": "user", "content": results})
+            results = []
+            for call, content in zip(resp.tool_calls, outputs):
+                steps.append({"tool": call.name, "input": call.input, "output": content})
+                results.append(
+                    {"type": "tool_result", "tool_use_id": call.id, "content": content}
+                )
+            messages.append({"role": "user", "content": results})
 
-    return await _finish(AgentResult(
-        output="(agent reached the maximum number of steps without a final answer)",
-        steps=steps,
-        usage=usage,
-    ))
+        return AgentResult(
+            output="(agent reached the maximum number of steps without a final answer)",
+            steps=steps,
+            usage=usage,
+        )
+    finally:
+        await _cleanup()
 
 
 class AnthropicLLM:

@@ -450,6 +450,12 @@ pub mod keys {
         "af:exec:bus"
     }
 
+    /// Pub/Sub channel carrying execution cancellation broadcasts across
+    /// platform instances and queue workers.
+    pub fn exec_cancel_channel() -> &'static str {
+        "af:exec:cancel"
+    }
+
     pub fn exec_queue_stream() -> &'static str {
         "af:exec:queue"
     }
