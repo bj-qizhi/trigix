@@ -8,6 +8,7 @@ pub mod attribution;
 pub mod audit;
 pub mod auth;
 pub mod cache;
+pub mod cancellation;
 pub mod comments;
 pub mod credentials;
 pub mod crypto;

@@ -14,7 +14,7 @@ use sqlx::Column as _;
 use sqlx::Row as _;
 use workflow_core::{Node, NodeType};
 
-use crate::approval::ApprovalGate;
+use crate::approval::{ApprovalGate, ApprovalWaitOutcome};
 use crate::egress::{self, EgressPolicy, MAX_EGRESS_RESPONSE_BYTES};
 use crate::runtime::{ExecutionContext, NodeExecutionResult, NodeExecutor};
 
@@ -858,11 +858,17 @@ async fn dispatch_builtin(
 }
 
 async fn execute_approval(context: &ExecutionContext, gate: &ApprovalGate) -> NodeExecutionResult {
-    let rx = gate.register(context.execution_id.clone()).await;
-    match rx.await {
-        Ok(true) => NodeExecutionResult::succeeded(r#"{"approved":true}"#.to_string()),
-        Ok(false) => NodeExecutionResult::failed("Rejected by approver".to_string()),
-        Err(_) => NodeExecutionResult::failed("Approval gate was closed".to_string()),
+    let waiter = gate.register(context.execution_id.clone()).await;
+    match waiter.wait().await {
+        ApprovalWaitOutcome::Approved => {
+            NodeExecutionResult::succeeded(r#"{"approved":true}"#.to_string())
+        }
+        ApprovalWaitOutcome::Rejected => {
+            NodeExecutionResult::failed("Rejected by approver".to_string())
+        }
+        ApprovalWaitOutcome::Cancelled => {
+            NodeExecutionResult::failed("Execution cancelled while awaiting approval".to_string())
+        }
     }
 }
 
@@ -885,13 +891,17 @@ async fn execute_wait(
     match mode {
         "resume" => match gate {
             Some(gate) => {
-                let rx = gate.register(context.execution_id.clone()).await;
-                match rx.await {
-                    // Any resolution resumes the run (the signal itself is the event).
-                    Ok(_) => NodeExecutionResult::succeeded(
-                        serde_json::json!({ "resumed": true, "mode": "resume" }).to_string(),
-                    ),
-                    Err(_) => NodeExecutionResult::failed("Wait gate was closed".to_string()),
+                let waiter = gate.register(context.execution_id.clone()).await;
+                match waiter.wait().await {
+                    // Any approval/rejection signal resumes the run (the signal itself is the event).
+                    ApprovalWaitOutcome::Approved | ApprovalWaitOutcome::Rejected => {
+                        NodeExecutionResult::succeeded(
+                            serde_json::json!({ "resumed": true, "mode": "resume" }).to_string(),
+                        )
+                    }
+                    ApprovalWaitOutcome::Cancelled => {
+                        NodeExecutionResult::failed("Execution cancelled while waiting to resume")
+                    }
                 }
             }
             None => NodeExecutionResult::failed("Wait resume mode requires the resume gate"),
@@ -915,11 +925,32 @@ async fn execute_wait(
             };
             // Guard against pathologically long holds (cap at 30 days).
             let secs = secs.min(60 * 60 * 24 * 30);
-            tokio::time::sleep(Duration::from_secs(secs)).await;
+            if !sleep_cancellable(Duration::from_secs(secs)).await {
+                return NodeExecutionResult::failed("Execution cancelled during wait");
+            }
             NodeExecutionResult::succeeded(
                 serde_json::json!({ "resumed": true, "mode": "duration", "waited_secs": secs })
                     .to_string(),
             )
+        }
+    }
+}
+
+async fn sleep_cancellable(duration: Duration) -> bool {
+    if duration.is_zero() {
+        return !execution_core::is_cancelled();
+    }
+    match execution_core::current_cancel_token() {
+        Some(token) => {
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => false,
+                _ = tokio::time::sleep(duration) => true,
+            }
+        }
+        None => {
+            tokio::time::sleep(duration).await;
+            true
         }
     }
 }
@@ -1146,7 +1177,8 @@ async fn execute_agent(
 
     // When someone is watching, stream the agent's tokens live. Any streaming
     // problem (transport, non-2xx, truncated stream) falls through to the
-    // buffered endpoint below — the live tokens are lost but the result is not.
+    // buffered endpoint below — unless the execution was cancelled, in which
+    // case we must abort immediately rather than firing a second AI call.
     if nodes_stream::streaming_enabled() {
         let stream_endpoint = format!("{}/v1/nodes/agent/stream", base_url.trim_end_matches('/'));
         if let Ok(response) = client.post(&stream_endpoint).json(&request).send().await {
@@ -1155,6 +1187,9 @@ async fn execute_agent(
                     return NodeExecutionResult::succeeded(output_json);
                 }
             }
+        }
+        if execution_core::is_cancelled() {
+            return NodeExecutionResult::failed("Execution cancelled");
         }
     }
 
@@ -1197,8 +1232,8 @@ async fn execute_delay(node: &Node) -> NodeExecutionResult {
         Some(s) => s.min(3600), // cap at 1 hour
         None => return NodeExecutionResult::failed("Delay node config missing 'seconds'"),
     };
-    if seconds > 0 {
-        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+    if seconds > 0 && !sleep_cancellable(std::time::Duration::from_secs(seconds)).await {
+        return NodeExecutionResult::failed("Execution cancelled during delay");
     }
     NodeExecutionResult::succeeded(serde_json::json!({ "waited_secs": seconds }).to_string())
 }
@@ -1869,6 +1904,9 @@ async fn execute_for_each(
     // Process items in batches of max_concurrency
     let mut all_results: Vec<serde_json::Value> = Vec::with_capacity(total);
     for chunk in items.chunks(max_concurrency) {
+        if execution_core::is_cancelled() {
+            return NodeExecutionResult::failed("Execution cancelled during ForEach");
+        }
         let tasks: Vec<_> = chunk
             .iter()
             .enumerate()

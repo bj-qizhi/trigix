@@ -8,7 +8,7 @@ import re
 from typing import Any
 
 import anthropic
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -19,6 +19,48 @@ from .rag.router import router as rag_router
 
 app = FastAPI(title="Trigix AI Runtime")
 app.include_router(rag_router)
+
+# Active execution tasks keyed by (tenant_id, execution_id) so an explicit
+# DELETE /v1/executions/{execution_id} cancels in-flight buffered or streaming
+# agent loops and triggers tool cleanup (e.g. closing browser sessions).
+_active_execution_tasks: dict[tuple[str, str], set[asyncio.Task[Any]]] = {}
+
+
+def _register_execution_task(
+    tenant_id: str, execution_id: str, task: asyncio.Task[Any]
+) -> tuple[str, str] | None:
+    if not execution_id:
+        return None
+    key = (tenant_id, execution_id)
+    _active_execution_tasks.setdefault(key, set()).add(task)
+    return key
+
+
+def _unregister_execution_task(key: tuple[str, str] | None, task: asyncio.Task[Any]) -> None:
+    if key is None:
+        return
+    tasks = _active_execution_tasks.get(key)
+    if tasks is not None:
+        tasks.discard(task)
+        if not tasks:
+            _active_execution_tasks.pop(key, None)
+
+
+@app.delete("/v1/executions/{execution_id}", status_code=204)
+async def cancel_execution(
+    execution_id: str,
+    x_trigix_tenant_id: str | None = Header(default=None, alias="x-trigix-tenant-id"),
+) -> Response:
+    tenant_id = (x_trigix_tenant_id or "").strip()
+    if not tenant_id:
+        raise HTTPException(status_code=401, detail="MissingTenant")
+    key = (tenant_id, execution_id)
+    tasks = list(_active_execution_tasks.get(key, ()))
+    if not tasks:
+        raise HTTPException(status_code=404, detail="ExecutionNotFound")
+    for task in tasks:
+        task.cancel()
+    return Response(status_code=204)
 
 class AgentNodeRequest(BaseModel):
     tenant_id: str = ""
@@ -123,12 +165,18 @@ def _assemble_output(result) -> str:
 @app.post("/v1/nodes/agent", response_model=AgentNodeResponse)
 async def run_agent_node(request: AgentNodeRequest) -> AgentNodeResponse:
     llm, system_prompt, user_message, tools, max_iterations = await _prepare_agent(request)
+    task = asyncio.create_task(
+        run_agent_loop(llm, system_prompt, user_message, tools, max_iterations)
+    )
+    reg_key = _register_execution_task(request.tenant_id, request.execution_id, task)
     try:
-        result = await run_agent_loop(
-            llm, system_prompt, user_message, tools, max_iterations
-        )
+        result = await task
+    except asyncio.CancelledError as exc:
+        raise HTTPException(status_code=409, detail="ExecutionCancelled") from exc
     except anthropic.APIError as exc:
         raise HTTPException(status_code=502, detail=f"Anthropic API error: {exc}") from exc
+    finally:
+        _unregister_execution_task(reg_key, task)
 
     return AgentNodeResponse(output_json=_assemble_output(result))
 
@@ -154,11 +202,14 @@ async def run_agent_node_stream(request: AgentNodeRequest) -> StreamingResponse:
                 on_text_delta=on_delta,
             )
             payload = {"done": True, "output_json": _assemble_output(result)}
+        except asyncio.CancelledError:
+            payload = {"cancelled": True, "error": "ExecutionCancelled"}
         except Exception as exc:  # surface the failure to the client, then stop
             payload = {"error": str(exc)}
         loop.call_soon_threadsafe(queue.put_nowait, payload)
 
     task = asyncio.create_task(drive())
+    reg_key = _register_execution_task(request.tenant_id, request.execution_id, task)
 
     async def gen():
         try:
@@ -168,7 +219,10 @@ async def run_agent_node_stream(request: AgentNodeRequest) -> StreamingResponse:
                 if "done" in item or "error" in item:
                     break
         finally:
-            task.cancel()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            _unregister_execution_task(reg_key, task)
 
     return StreamingResponse(gen(), media_type="text/event-stream")
 

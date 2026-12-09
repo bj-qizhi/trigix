@@ -336,6 +336,7 @@ where
 
     pub async fn cancel(&self, tenant_id: &str, execution_id: &str) -> Result<(), ExecutionError> {
         self.store.cancel(tenant_id, execution_id).await?;
+        crate::cancellation::publish_cancel(tenant_id, execution_id);
         let _ = self.executor.cancel(tenant_id, execution_id).await;
         let aborted = self
             .active
@@ -351,6 +352,12 @@ where
             );
             crate::http::METRIC_EXEC_CANCELLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        if let Ok(record) = self.store.get(tenant_id, execution_id).await {
+            if let Ok(data) = serde_json::to_string(&record) {
+                crate::execution_bus::publish(execution_id, "update", data);
+            }
+        }
+        crate::execution_bus::close(execution_id);
         Ok(())
     }
 
@@ -1070,6 +1077,23 @@ where
     S: ExecutionStore + Clone + 'static,
 {
     async fn start(&self, record: &ExecutionRecord) -> Result<(), ExecutionError> {
+        let cancel_guard = crate::cancellation::register(&record.tenant_id, &record.id);
+        let cancel_token = cancel_guard.token();
+
+        // Close the TOCTOU window between enqueue/spawn and token registration:
+        // if the execution was already cancelled before we started, exit cleanly.
+        if self
+            .store
+            .get(&record.tenant_id, &record.id)
+            .await
+            .map(|current| current.status == ExecutionStatus::Cancelled)
+            .unwrap_or(false)
+        {
+            self.approval_gate.cancel(&record.id);
+            crate::execution_bus::close(&record.id);
+            return Ok(());
+        }
+
         let gate = std::sync::Arc::clone(&self.approval_gate);
         let ai_url = std::env::var("AI_RUNTIME_BASE_URL").ok();
         let node_executor = trigix_executor::executor::DispatchingNodeExecutor::new(ai_url)
@@ -1097,24 +1121,44 @@ where
                 let data = serde_json::json!({ "node_id": node_id, "delta": delta }).to_string();
                 crate::execution_bus::publish(&stream_exec_id, "token", data);
             });
-        let report = execution_core::TENANT_ID
+        let report = execution_core::CANCEL_TOKEN
             .scope(
-                Some(record.tenant_id.clone()),
-                execution_core::TOKEN_SINK.scope(
-                    Some(token_sink),
-                    run_workflow_with_progress_for_tenant(
-                        record.tenant_id.clone(),
-                        record.id.clone(),
-                        &record.graph,
-                        record.input_json.clone(),
-                        &node_executor,
-                        &progress,
-                        record.dry_run,
+                Some(cancel_token.clone()),
+                execution_core::TENANT_ID.scope(
+                    Some(record.tenant_id.clone()),
+                    execution_core::TOKEN_SINK.scope(
+                        Some(token_sink),
+                        run_workflow_with_progress_for_tenant(
+                            record.tenant_id.clone(),
+                            record.id.clone(),
+                            &record.graph,
+                            record.input_json.clone(),
+                            &node_executor,
+                            &progress,
+                            record.dry_run,
+                        ),
                     ),
                 ),
             )
             .await
             .map_err(|_| ExecutionError::ExecutorUnavailable)?;
+
+        if report.status == ExecutionStatus::Cancelled || cancel_token.is_cancelled() {
+            self.approval_gate.cancel(&record.id);
+            let _ = self.store.cancel(&record.tenant_id, &record.id).await;
+            if let Ok(cancelled) = self.store.get(&record.tenant_id, &record.id).await {
+                if let Ok(data) = serde_json::to_string(&cancelled) {
+                    crate::execution_bus::publish(&record.id, "update", data);
+                }
+            }
+            crate::execution_bus::close(&record.id);
+            let _ = crate::http::METRIC_EXEC_RUNNING.try_update(
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+                |value| Some(value.saturating_sub(1)),
+            );
+            return Ok(());
+        }
 
         let completed = self
             .store
@@ -1127,7 +1171,11 @@ where
         }
         crate::execution_bus::close(&record.id);
         // Decrement running counter regardless of final status.
-        crate::http::METRIC_EXEC_RUNNING.fetch_sub(1, AtomicOrdering::Relaxed);
+        let _ = crate::http::METRIC_EXEC_RUNNING.try_update(
+            AtomicOrdering::Relaxed,
+            AtomicOrdering::Relaxed,
+            |value| Some(value.saturating_sub(1)),
+        );
         match completed.status {
             ExecutionStatus::Succeeded => {
                 crate::http::METRIC_EXEC_SUCCEEDED.fetch_add(1, AtomicOrdering::Relaxed)
@@ -1174,6 +1222,33 @@ where
         }
         Ok(())
     }
+
+    async fn cancel(&self, tenant_id: &str, execution_id: &str) -> Result<(), ExecutionError> {
+        crate::cancellation::publish_cancel(tenant_id, execution_id);
+        self.approval_gate.cancel(execution_id);
+        if let Ok(base_url) = std::env::var("AI_RUNTIME_BASE_URL") {
+            let base = base_url.trim().trim_end_matches('/').to_string();
+            if !base.is_empty() {
+                let tenant = tenant_id.to_string();
+                let exec_id = execution_id.to_string();
+                tokio::spawn(async move {
+                    let _ = reqwest::Client::new()
+                        .delete(format!("{base}/v1/executions/{exec_id}"))
+                        .header("x-trigix-tenant-id", tenant)
+                        .timeout(std::time::Duration::from_secs(3))
+                        .send()
+                        .await;
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+enum RemoteStreamOutcome {
+    Completed(ExecutionReport),
+    Cancelled,
+    Fallback,
 }
 
 #[derive(Clone)]
@@ -1202,24 +1277,26 @@ where
     /// Drive the remote executor's streaming endpoint, republishing each node and
     /// token event onto the local execution bus (so live SSE subscribers see a
     /// separate-mode run exactly like an inline one) and persisting node results.
-    /// Returns the final report, or `None` on any transport/stream trouble so the
-    /// caller falls back to the buffered endpoint.
+    /// Distinguishes explicit cancellation from transport/stream errors so a
+    /// cancelled stream never falls back and re-runs the workflow.
     async fn run_streaming(
         &self,
         record: &ExecutionRecord,
         request: &RemoteRunExecutionRequest,
-    ) -> Option<ExecutionReport> {
+    ) -> RemoteStreamOutcome {
         use tokio_stream::StreamExt;
 
-        let response = self
+        let Ok(response) = self
             .http
             .post(&self.stream_endpoint)
             .json(request)
             .send()
             .await
-            .ok()?;
+        else {
+            return RemoteStreamOutcome::Fallback;
+        };
         if !response.status().is_success() {
-            return None;
+            return RemoteStreamOutcome::Fallback;
         }
         let nodes_by_id: HashMap<String, String> = record
             .graph
@@ -1232,7 +1309,9 @@ where
         let mut buf = String::new();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let bytes = chunk.ok()?;
+            let Ok(bytes) = chunk else {
+                return RemoteStreamOutcome::Fallback;
+            };
             buf.push_str(&String::from_utf8_lossy(&bytes));
             while let Some(nl) = buf.find('\n') {
                 let line: String = buf.drain(..=nl).collect();
@@ -1289,12 +1368,21 @@ where
                             .get("report")
                             .and_then(|r| serde_json::from_value(r.clone()).ok());
                     }
-                    Some("error") => return None,
+                    Some("error") => {
+                        if v.get("message").and_then(|m| m.as_str()) == Some("ExecutionCancelled") {
+                            return RemoteStreamOutcome::Cancelled;
+                        }
+                        return RemoteStreamOutcome::Fallback;
+                    }
                     _ => {}
                 }
             }
         }
-        report
+        match report {
+            Some(r) if r.status == ExecutionStatus::Cancelled => RemoteStreamOutcome::Cancelled,
+            Some(r) => RemoteStreamOutcome::Completed(r),
+            None => RemoteStreamOutcome::Fallback,
+        }
     }
 }
 
@@ -1303,6 +1391,9 @@ where
     S: ExecutionStore,
 {
     async fn start(&self, record: &ExecutionRecord) -> Result<(), ExecutionError> {
+        let cancel_guard = crate::cancellation::register(&record.tenant_id, &record.id);
+        let cancel_token = cancel_guard.token();
+
         let request = RemoteRunExecutionRequest {
             tenant_id: record.tenant_id.clone(),
             execution_id: record.id.clone(),
@@ -1312,28 +1403,62 @@ where
         };
 
         // Prefer the streaming endpoint so a separate/queue-mode run drives the
-        // same live node + token updates as inline; on any streaming trouble we
-        // fall back to the buffered request/response below.
-        if let Some(report) = self.run_streaming(record, &request).await {
-            let completed = self
-                .store
-                .complete(&record.tenant_id, &record.id, report)
-                .await?;
-            if let Ok(data) = serde_json::to_string(&completed) {
-                crate::execution_bus::publish(&record.id, "update", data);
+        // same live node + token updates as inline; on transport trouble we
+        // fall back to the buffered endpoint, but NEVER on cancellation.
+        let stream_outcome = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => RemoteStreamOutcome::Cancelled,
+            outcome = self.run_streaming(record, &request) => outcome,
+        };
+        match stream_outcome {
+            RemoteStreamOutcome::Completed(report) => {
+                let completed = self
+                    .store
+                    .complete(&record.tenant_id, &record.id, report)
+                    .await?;
+                if let Ok(data) = serde_json::to_string(&completed) {
+                    crate::execution_bus::publish(&record.id, "update", data);
+                }
+                crate::execution_bus::close(&record.id);
+                fire_callback_if_set(&completed);
+                return Ok(());
             }
+            RemoteStreamOutcome::Cancelled => {
+                let _ = self.store.cancel(&record.tenant_id, &record.id).await;
+                if let Ok(cancelled) = self.store.get(&record.tenant_id, &record.id).await {
+                    if let Ok(data) = serde_json::to_string(&cancelled) {
+                        crate::execution_bus::publish(&record.id, "update", data);
+                    }
+                }
+                crate::execution_bus::close(&record.id);
+                return Ok(());
+            }
+            RemoteStreamOutcome::Fallback => {}
+        }
+
+        if cancel_token.is_cancelled() {
+            let _ = self.store.cancel(&record.tenant_id, &record.id).await;
             crate::execution_bus::close(&record.id);
-            fire_callback_if_set(&completed);
             return Ok(());
         }
 
-        let response = self
-            .http
-            .post(&self.endpoint)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|_| ExecutionError::ExecutorUnavailable)?;
+        let response = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                let _ = self.store.cancel(&record.tenant_id, &record.id).await;
+                crate::execution_bus::close(&record.id);
+                return Ok(());
+            }
+            res = self.http.post(&self.endpoint).json(&request).send() => {
+                res.map_err(|_| ExecutionError::ExecutorUnavailable)?
+            }
+        };
+
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            let _ = self.store.cancel(&record.tenant_id, &record.id).await;
+            crate::execution_bus::close(&record.id);
+            return Ok(());
+        }
 
         if !response.status().is_success() {
             return Err(ExecutionError::ExecutorUnavailable);
@@ -1348,11 +1473,16 @@ where
             .store
             .complete(&record.tenant_id, &record.id, report)
             .await?;
+        if let Ok(data) = serde_json::to_string(&completed) {
+            crate::execution_bus::publish(&record.id, "update", data);
+        }
+        crate::execution_bus::close(&record.id);
         fire_callback_if_set(&completed);
         Ok(())
     }
 
     async fn cancel(&self, tenant_id: &str, execution_id: &str) -> Result<(), ExecutionError> {
+        crate::cancellation::publish_cancel(tenant_id, execution_id);
         let base = self
             .endpoint
             .strip_suffix("/v1/executions:run")
@@ -1396,6 +1526,24 @@ impl ExecutorClient for QueueExecutorClient {
             .xadd(stream, &[("job", &job)])
             .await
             .ok_or(ExecutionError::ExecutorUnavailable)?;
+        Ok(())
+    }
+
+    async fn cancel(&self, tenant_id: &str, execution_id: &str) -> Result<(), ExecutionError> {
+        crate::cancellation::publish_cancel(tenant_id, execution_id);
+        // When the global cancellation bridge isn't installed (e.g. standalone
+        // worker or unit test), publish directly on this client's Redis cache.
+        if !crate::cancellation::has_remote_publisher() {
+            let payload = serde_json::json!({
+                "origin": crate::execution_bus::INSTANCE_ID.as_str(),
+                "tenant_id": tenant_id,
+                "execution_id": execution_id,
+            })
+            .to_string();
+            self.cache
+                .publish(crate::cache::keys::exec_cancel_channel(), &payload)
+                .await;
+        }
         Ok(())
     }
 
@@ -3267,5 +3415,170 @@ mod tests {
             service.count_running_by_tenant("tenant-1").await.unwrap(),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_releases_approval_gate_and_publishes_terminal_bus_event() {
+        let store = MemoryExecutionStore::default();
+        let gate = std::sync::Arc::new(ApprovalGate::default());
+        let executor = InlineExecutorClient::new(store.clone(), std::sync::Arc::clone(&gate));
+        let service = ExecutionService::new(store, executor);
+
+        let mut req = valid_request();
+        req.graph = WorkflowGraph {
+            workflow_version_id: "version-1".to_string(),
+            nodes: vec![
+                Node {
+                    id: "trigger".to_string(),
+                    node_type: NodeType::Trigger,
+                    config: None,
+                },
+                Node {
+                    id: "approve".to_string(),
+                    node_type: NodeType::Approval,
+                    config: None,
+                },
+            ],
+            edges: vec![Edge {
+                source: "trigger".to_string(),
+                target: "approve".to_string(),
+                condition_label: None,
+            }],
+            input_schema: vec![],
+            output_schema: vec![],
+        };
+
+        let record = service.start(req).await.unwrap();
+        let mut bus_rx = crate::execution_bus::subscribe(&record.id);
+
+        // Wait for the approval node to register on the gate
+        for _ in 0..100 {
+            if gate.is_waiting(&record.id).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            gate.is_waiting(&record.id).await,
+            "execution should be waiting on approval gate"
+        );
+
+        service.cancel("tenant-1", &record.id).await.unwrap();
+
+        assert!(
+            !gate.is_waiting(&record.id).await,
+            "approval gate must be cleared immediately on cancel"
+        );
+        let updated = service.get("tenant-1", &record.id).await.unwrap();
+        assert_eq!(updated.status, ExecutionStatus::Cancelled);
+
+        // Live SSE subscribers should receive the terminal cancelled update immediately
+        let mut saw_cancelled_update = false;
+        while let Ok(Ok(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), bus_rx.recv()).await
+        {
+            if ev.event == "update" && ev.data.contains(r#""status":"cancelled""#) {
+                saw_cancelled_update = true;
+                break;
+            }
+        }
+        assert!(
+            saw_cancelled_update,
+            "expected immediate cancelled update event on execution_bus"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_executor_cancel_does_not_fallback_to_buffered_rerun() {
+        use axum::extract::Path;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::sse::{Event, Sse};
+        use axum::routing::{delete, post};
+        use axum::Router;
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let cancel_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        let buffered_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let delete_calls = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let notify_stream = std::sync::Arc::clone(&cancel_notify);
+        let buffered_counter = std::sync::Arc::clone(&buffered_calls);
+        let notify_delete = std::sync::Arc::clone(&cancel_notify);
+        let delete_counter = std::sync::Arc::clone(&delete_calls);
+
+        let app = Router::new()
+            .route(
+                "/v1/run-stream",
+                post(move || {
+                    let notify = std::sync::Arc::clone(&notify_stream);
+                    async move {
+                        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(8);
+                        tokio::spawn(async move {
+                            notify.notified().await;
+                            let _ = tx
+                                .send(Ok(Event::default()
+                                    .event("error")
+                                    .data(r#"{"kind":"error","message":"ExecutionCancelled"}"#)))
+                                .await;
+                        });
+                        Sse::new(ReceiverStream::new(rx))
+                    }
+                }),
+            )
+            .route(
+                "/v1/executions:run",
+                post(move || {
+                    let counter = std::sync::Arc::clone(&buffered_counter);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            )
+            .route(
+                "/v1/executions/:execution_id",
+                delete(move |Path(_id): Path<String>, headers: HeaderMap| {
+                    let notify = std::sync::Arc::clone(&notify_delete);
+                    let counter = std::sync::Arc::clone(&delete_counter);
+                    async move {
+                        if headers.get("x-trigix-tenant-id").is_some() {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            notify.notify_waiters();
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::UNAUTHORIZED
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = MemoryExecutionStore::default();
+        let client = HttpExecutorClient::new(format!("http://{addr}"), store.clone());
+        let service = ExecutionService::new(store, client);
+
+        let record = service.start(valid_request()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        service.cancel("tenant-1", &record.id).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let final_rec = service.get("tenant-1", &record.id).await.unwrap();
+        assert_eq!(final_rec.status, ExecutionStatus::Cancelled);
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            buffered_calls.load(Ordering::SeqCst),
+            0,
+            "cancelled streaming execution must never fall back to /v1/executions:run"
+        );
+
+        server.abort();
     }
 }

@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+pub use tokio_util::sync::CancellationToken;
 use tracing::{info, info_span, Instrument};
 use workflow_core::{GraphError, Node, NodeType, WorkflowGraph};
 
@@ -23,6 +24,7 @@ pub type TokenSink = std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>;
 tokio::task_local! {
     pub static TOKEN_SINK: Option<TokenSink>;
     pub static TENANT_ID: Option<String>;
+    pub static CANCEL_TOKEN: Option<CancellationToken>;
 }
 
 /// Return the authenticated Tenant bound by the execution host. External
@@ -30,6 +32,17 @@ tokio::task_local! {
 /// tenant identifier from Workflow configuration.
 pub fn current_tenant_id() -> Option<String> {
     TENANT_ID.try_with(Clone::clone).ok().flatten()
+}
+
+/// Return the active cooperative cancellation token for the current execution,
+/// if the host installed one via `CANCEL_TOKEN.scope(...)`.
+pub fn current_cancel_token() -> Option<CancellationToken> {
+    CANCEL_TOKEN.try_with(Clone::clone).ok().flatten()
+}
+
+/// True when the active execution's cancellation token has been triggered.
+pub fn is_cancelled() -> bool {
+    current_cancel_token().is_some_and(|token| token.is_cancelled())
 }
 
 /// Emit a token delta for `node_id` if a streaming sink is active for this
@@ -282,7 +295,21 @@ pub async fn run_workflow_with_progress_for_tenant(
     let mut failed_nodes: HashSet<String> = HashSet::new();
     let mut condition_results: HashMap<String, bool> = HashMap::new();
 
+    let cancel_token = current_cancel_token();
+
     'levels: for level in &levels {
+        if cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            info!(execution_id = %execution_id, status = "cancelled", "workflow cancelled before level");
+            return Ok(ExecutionReport {
+                execution_id,
+                status: ExecutionStatus::Cancelled,
+                node_results,
+            });
+        }
+
         // Determine which nodes in this level should run vs skip.
         let mut to_run: Vec<(String, Node)> = Vec::new();
 
@@ -366,12 +393,29 @@ pub async fn run_workflow_with_progress_for_tenant(
             })
             .collect();
 
-        // Poll all futures concurrently using futures::future::join_all.
+        // Poll all futures concurrently using futures::future::join_all,
+        // racing against the cooperative cancellation token when installed so
+        // in-flight node futures are dropped immediately on cancel.
         let level_results: Vec<(u64, Instant, NodeExecutionResult)> = {
             use futures::future::join_all;
             let starts: Vec<(u64, Instant)> = futs.iter().map(|(ms, s, _)| (*ms, *s)).collect();
             let futures_only: Vec<_> = futs.into_iter().map(|(_, _, f)| f).collect();
-            let results = join_all(futures_only).await;
+            let results = if let Some(token) = &cancel_token {
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => {
+                        info!(execution_id = %execution_id, status = "cancelled", "workflow cancelled mid-level");
+                        return Ok(ExecutionReport {
+                            execution_id,
+                            status: ExecutionStatus::Cancelled,
+                            node_results,
+                        });
+                    }
+                    results = join_all(futures_only) => results,
+                }
+            } else {
+                join_all(futures_only).await
+            };
             starts
                 .into_iter()
                 .zip(results)
@@ -1015,5 +1059,144 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_token_drops_in_flight_node_and_returns_cancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct DropGuard(Arc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct BlockingExecutor {
+            started: Arc<tokio::sync::Notify>,
+            dropped: Arc<AtomicBool>,
+            executed: Mutex<Vec<String>>,
+        }
+
+        impl NodeExecutor for BlockingExecutor {
+            fn execute<'a>(
+                &'a self,
+                node: &'a Node,
+                _ctx: &'a ExecutionContext,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = NodeExecutionResult> + Send + 'a>>
+            {
+                self.executed.lock().unwrap().push(node.id.clone());
+                let id = node.id.clone();
+                let started = Arc::clone(&self.started);
+                let dropped = Arc::clone(&self.dropped);
+                Box::pin(async move {
+                    if id == "slow" {
+                        let _guard = DropGuard(dropped);
+                        started.notify_one();
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                    NodeExecutionResult::succeeded("{}")
+                })
+            }
+        }
+
+        let graph = WorkflowGraph {
+            workflow_version_id: "v1".to_string(),
+            nodes: vec![
+                Node {
+                    id: "trigger".to_string(),
+                    node_type: NodeType::Trigger,
+                    config: None,
+                },
+                Node {
+                    id: "slow".to_string(),
+                    node_type: NodeType::Delay,
+                    config: None,
+                },
+                Node {
+                    id: "after".to_string(),
+                    node_type: NodeType::Transform,
+                    config: None,
+                },
+            ],
+            edges: vec![
+                Edge {
+                    source: "trigger".to_string(),
+                    target: "slow".to_string(),
+                    condition_label: None,
+                },
+                Edge {
+                    source: "slow".to_string(),
+                    target: "after".to_string(),
+                    condition_label: None,
+                },
+            ],
+            input_schema: vec![],
+            output_schema: vec![],
+        };
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let executor = Arc::new(BlockingExecutor {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+            executed: Mutex::new(Vec::new()),
+        });
+        let token = CancellationToken::new();
+        let cancel_handle = token.clone();
+        let started_wait = Arc::clone(&started);
+        tokio::spawn(async move {
+            started_wait.notified().await;
+            cancel_handle.cancel();
+        });
+
+        let report = CANCEL_TOKEN
+            .scope(
+                Some(token),
+                run_workflow("exec-cancel-1", &graph, "{}", executor.as_ref(), false),
+            )
+            .await
+            .expect("cancelled report");
+
+        assert_eq!(report.status, ExecutionStatus::Cancelled);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "in-flight future must be dropped"
+        );
+        assert_eq!(
+            *executor.executed.lock().unwrap(),
+            vec!["trigger".to_string(), "slow".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_token_skips_entire_workflow() {
+        let graph = WorkflowGraph {
+            workflow_version_id: "v1".to_string(),
+            nodes: vec![Node {
+                id: "trigger".to_string(),
+                node_type: NodeType::Trigger,
+                config: None,
+            }],
+            edges: vec![],
+            input_schema: vec![],
+            output_schema: vec![],
+        };
+        let executor = EchoExecutor::default();
+        let token = CancellationToken::new();
+        token.cancel();
+
+        let report = CANCEL_TOKEN
+            .scope(
+                Some(token),
+                run_workflow("exec-pre-cancel", &graph, "{}", &executor, false),
+            )
+            .await
+            .expect("cancelled report");
+
+        assert_eq!(report.status, ExecutionStatus::Cancelled);
+        assert!(executor.executed_nodes.lock().unwrap().is_empty());
+        assert!(report.node_results.is_empty());
     }
 }

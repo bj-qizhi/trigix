@@ -70,6 +70,36 @@ egress model:
   memory immediately before dispatch—including on retries and queue-worker
   dequeues.
 
+## End-to-end active cancellation
+
+Cancellation propagates cooperatively from Platform APIs through Execution
+drivers, Node handlers, and external runtimes:
+
+- **Task-local `CancellationToken`**: `execution_core::CANCEL_TOKEN` scopes a
+  `tokio_util::sync::CancellationToken` across each workflow run (and any nested
+  `SubWorkflow` / `ForEach` invocations). The DAG runner checks the token before
+  each level and races `join_all` against `token.cancelled()`, immediately
+  dropping in-flight Node futures and returning `ExecutionStatus::Cancelled`.
+- **Cross-instance Redis Pub/Sub fan-out**: Platform executions register an RAII
+  `CancellationGuard` in `platform::cancellation` keyed by
+  `(tenant_id, execution_id)`. Cancelling an Execution marks the store
+  `Cancelled`, triggers all matching local tokens, publishes an immediate
+  terminal `update` snapshot on `execution_bus`, and broadcasts on
+  `af:exec:cancel` so peer instances and queue workers cancel in-flight work
+  without relying on tight DB polling (a 2-second DB poll remains only as a
+  reconnect safety net).
+- **RAII `ApprovalGate` release**: `ApprovalGate::register` returns an RAII
+  `ApprovalWaiter` that awaits `CANCEL_TOKEN` and removes its pending entry on
+  drop or explicit `ApprovalGate::cancel`, preventing leaked `waiting_approval`
+  state after cancellation.
+- **Remote Executor and AI Runtime propagation**: `HttpExecutorClient` sends
+  `DELETE /v1/executions/{id}` with `x-trigix-tenant-id`, races remote streams
+  against `CANCEL_TOKEN`, and never falls back to `/v1/executions:run` after
+  cancellation. Both the standalone Executor and AI Runtime (`DELETE
+  /v1/executions/{id}`) actively cancel in-flight tasks and execute Agent tool
+  `cleanup()` callbacks in a `finally` block so resources such as Browser
+  Sessions are always released.
+
 ## Tenant isolation
 
 Every Store query must continue binding `tenant_id`; callers must treat a record

@@ -498,6 +498,57 @@ fn spawn_execution_bus_bridge(state: AppState) {
     });
 }
 
+/// Bridges execution cancellation across platform instances and queue workers
+/// via Redis Pub/Sub (`af:exec:cancel`). Cancelling on any instance signals
+/// peer instances immediately without waiting for DB polling.
+fn spawn_cancellation_bridge(state: AppState) {
+    if !state.cache.is_available() {
+        return;
+    }
+    let channel = crate::cache::keys::exec_cancel_channel();
+
+    let cache = state.cache.clone();
+    crate::cancellation::set_remote_publisher(std::sync::Arc::new(
+        move |tenant_id: &str, exec_id: &str| {
+            let payload = serde_json::json!({
+                "origin": crate::execution_bus::INSTANCE_ID.as_str(),
+                "tenant_id": tenant_id,
+                "execution_id": exec_id,
+            })
+            .to_string();
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.publish(channel, &payload).await });
+        },
+    ));
+
+    tokio::spawn(async move {
+        use tokio_stream::StreamExt;
+        let Some(mut stream) = state.cache.subscribe_channel(channel).await else {
+            return;
+        };
+        tracing::info!("Execution cancellation Redis bridge started");
+        while let Some(payload) = stream.next().await {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload) else {
+                continue;
+            };
+            if v.get("origin").and_then(|x| x.as_str())
+                == Some(crate::execution_bus::INSTANCE_ID.as_str())
+            {
+                continue;
+            }
+            let (Some(tenant_id), Some(exec_id)) = (
+                v.get("tenant_id").and_then(|x| x.as_str()),
+                v.get("execution_id").and_then(|x| x.as_str()),
+            ) else {
+                continue;
+            };
+            crate::cancellation::deliver_from_remote(tenant_id, exec_id);
+            state.approval_gate.cancel(exec_id);
+            crate::execution_bus::close(exec_id);
+        }
+    });
+}
+
 /// Reads from `af:exec:queue` stream using consumer group `af:exec:workers`.
 /// Each message contains a serialized `ExecutionRecord`; the worker runs it inline
 /// and ACKs the message on completion.
@@ -648,30 +699,62 @@ fn spawn_queue_worker(state: AppState) {
                                 }
                             }
                         });
+                        let cancel_guard =
+                            crate::cancellation::register(&record.tenant_id, &record.id);
+                        let cancel_token = cancel_guard.token();
+
+                        // Re-check store after registering the cancellation token so
+                        // a cancel issued between dequeue and registration cannot be missed.
+                        if state
+                            .execution_service
+                            .get(&record.tenant_id, &record.id)
+                            .await
+                            .map(|current| {
+                                current.status == execution_core::ExecutionStatus::Cancelled
+                            })
+                            .unwrap_or(false)
+                        {
+                            tracing::info!(execution_id = %record.id, "Skipping cancelled execution");
+                            state.approval_gate.cancel(&record.id);
+                            state.cache.xack(stream, group, &msg_id).await;
+                            continue;
+                        }
+
                         let cancellation_store = state.execution_service.store().clone();
                         let cancellation_tenant = record.tenant_id.clone();
                         let cancellation_execution = record.id.clone();
+                        let fallback_token = cancel_token.clone();
                         let wait_for_cancellation = async move {
                             let mut interval =
-                                tokio::time::interval(std::time::Duration::from_millis(250));
+                                tokio::time::interval(std::time::Duration::from_secs(2));
                             interval.tick().await;
                             loop {
-                                interval.tick().await;
-                                if cancellation_store
-                                    .get(&cancellation_tenant, &cancellation_execution)
-                                    .await
-                                    .map(|current| {
-                                        current.status == execution_core::ExecutionStatus::Cancelled
-                                    })
-                                    .unwrap_or(false)
-                                {
-                                    break;
+                                tokio::select! {
+                                    biased;
+                                    _ = fallback_token.cancelled() => break,
+                                    _ = interval.tick() => {
+                                        if cancellation_store
+                                            .get(&cancellation_tenant, &cancellation_execution)
+                                            .await
+                                            .map(|current| {
+                                                current.status == execution_core::ExecutionStatus::Cancelled
+                                            })
+                                            .unwrap_or(false)
+                                        {
+                                            fallback_token.cancel();
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         };
                         let execution_result = tokio::select! {
                             result = inline.start(&record) => Some(result),
-                            _ = wait_for_cancellation => None,
+                            _ = wait_for_cancellation => {
+                                state.approval_gate.cancel(&record.id);
+                                crate::execution_bus::close(&record.id);
+                                None
+                            }
                         };
                         let _ = stop_heartbeat.send(());
                         let _ = heartbeat.await;
@@ -1279,6 +1362,7 @@ pub fn router_with_all_stores(
     spawn_schedule_runner(state.clone());
     spawn_execution_timeout_guard(state.clone());
     spawn_execution_bus_bridge(state.clone());
+    spawn_cancellation_bridge(state.clone());
     spawn_device_stale_guard(state.clone());
     spawn_desktop_command_timeout_guard(state.clone());
     if state.cache.is_available() {

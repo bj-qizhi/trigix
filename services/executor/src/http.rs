@@ -37,7 +37,9 @@ pub struct RunExecutionRequest {
 #[derive(Clone)]
 struct AppState {
     executor: Arc<DispatchingNodeExecutor>,
-    active: Arc<Mutex<HashMap<String, futures::future::AbortHandle>>>,
+    ai_runtime_base_url: Option<String>,
+    http_client: reqwest::Client,
+    active: Arc<Mutex<HashMap<String, execution_core::CancellationToken>>>,
 }
 
 pub fn router() -> Router {
@@ -47,7 +49,9 @@ pub fn router() -> Router {
 
 pub fn router_with_config(ai_runtime_base_url: Option<String>) -> Router {
     let state = AppState {
-        executor: Arc::new(DispatchingNodeExecutor::new(ai_runtime_base_url)),
+        executor: Arc::new(DispatchingNodeExecutor::new(ai_runtime_base_url.clone())),
+        ai_runtime_base_url,
+        http_client: reqwest::Client::new(),
         active: Arc::new(Mutex::new(HashMap::new())),
     };
 
@@ -91,17 +95,31 @@ async fn run_execution_stream(
     let active = Arc::clone(&state.active);
     let active_key = execution_key(&request.tenant_id, &request.execution_id);
     let cleanup_key = active_key.clone();
-    let (abort_handle, abort_registration) = futures::future::AbortHandle::new_pair();
+    let cancel_token = execution_core::CancellationToken::new();
     if let Ok(mut executions) = active.lock() {
-        if let Some(previous) = executions.insert(active_key, abort_handle) {
-            previous.abort();
+        if let Some(previous) = executions.insert(active_key, cancel_token.clone()) {
+            previous.cancel();
         }
     }
+
+    // Cancel the execution if the SSE caller drops the connection mid-stream.
+    let disconnect_tx = tx.clone();
+    let disconnect_token = cancel_token.clone();
+    let disconnect_guard = tokio::spawn(async move {
+        tokio::select! {
+            _ = disconnect_tx.closed() => disconnect_token.cancel(),
+            _ = disconnect_token.cancelled() => {}
+        }
+    });
 
     tokio::spawn(async move {
         if let Err(err) = validate_request(&request) {
             let data = serde_json::json!({ "kind": "error", "message": err.message }).to_string();
             let _ = tx.try_send(Ok(SseEvent::default().event("error").data(data)));
+            if let Ok(mut executions) = active.lock() {
+                executions.remove(&cleanup_key);
+            }
+            disconnect_guard.abort();
             return;
         }
 
@@ -114,40 +132,47 @@ async fn run_execution_stream(
         });
 
         let tenant_id = request.tenant_id.clone();
-        let result = futures::future::Abortable::new(
-            execution_core::TENANT_ID.scope(
-                Some(tenant_id.clone()),
-                TOKEN_SINK.scope(
-                    Some(sink),
-                    run_workflow_with_progress_for_tenant(
-                        tenant_id,
-                        request.execution_id,
-                        &request.graph,
-                        request.input_json,
-                        &node_executor,
-                        &progress,
-                        request.dry_run,
+        let result = execution_core::CANCEL_TOKEN
+            .scope(
+                Some(cancel_token.clone()),
+                execution_core::TENANT_ID.scope(
+                    Some(tenant_id.clone()),
+                    TOKEN_SINK.scope(
+                        Some(sink),
+                        run_workflow_with_progress_for_tenant(
+                            tenant_id,
+                            request.execution_id,
+                            &request.graph,
+                            request.input_json,
+                            &node_executor,
+                            &progress,
+                            request.dry_run,
+                        ),
                     ),
                 ),
-            ),
-            abort_registration,
-        )
-        .await;
+            )
+            .await;
 
+        disconnect_guard.abort();
         if let Ok(mut executions) = active.lock() {
             executions.remove(&cleanup_key);
         }
 
         let data = match result {
-            Ok(Ok(report)) => match serde_json::to_string(&report) {
+            Ok(report)
+                if report.status == execution_core::ExecutionStatus::Cancelled
+                    || cancel_token.is_cancelled() =>
+            {
+                r#"{"kind":"error","message":"ExecutionCancelled"}"#.to_string()
+            }
+            Ok(report) => match serde_json::to_string(&report) {
                 Ok(report_json) => format!(r#"{{"kind":"report","report":{report_json}}}"#),
                 Err(_) => r#"{"kind":"error","message":"SerializeReport"}"#.to_string(),
             },
-            Ok(Err(err)) => {
+            Err(err) => {
                 let message = ApiError::from(err).message;
                 serde_json::json!({ "kind": "error", "message": message }).to_string()
             }
-            Err(_) => r#"{"kind":"error","message":"ExecutionCancelled"}"#.to_string(),
         };
         let event = if data.contains(r#""kind":"report""#) {
             "report"
@@ -172,35 +197,38 @@ async fn run_execution(
 
     let node_executor = (*state.executor).clone();
     let active_key = execution_key(&request.tenant_id, &request.execution_id);
-    let (abort_handle, abort_registration) = futures::future::AbortHandle::new_pair();
+    let cancel_token = execution_core::CancellationToken::new();
     if let Ok(mut executions) = state.active.lock() {
-        if let Some(previous) = executions.insert(active_key.clone(), abort_handle) {
-            previous.abort();
+        if let Some(previous) = executions.insert(active_key.clone(), cancel_token.clone()) {
+            previous.cancel();
         }
     }
     let tenant_id = request.tenant_id.clone();
-    let result = futures::future::Abortable::new(
-        execution_core::TENANT_ID.scope(
-            Some(tenant_id.clone()),
-            run_workflow_for_tenant(
-                tenant_id,
-                request.execution_id,
-                &request.graph,
-                request.input_json,
-                &node_executor,
-                request.dry_run,
+    let report = execution_core::CANCEL_TOKEN
+        .scope(
+            Some(cancel_token.clone()),
+            execution_core::TENANT_ID.scope(
+                Some(tenant_id.clone()),
+                run_workflow_for_tenant(
+                    tenant_id,
+                    request.execution_id,
+                    &request.graph,
+                    request.input_json,
+                    &node_executor,
+                    request.dry_run,
+                ),
             ),
-        ),
-        abort_registration,
-    )
-    .await;
+        )
+        .await?;
     if let Ok(mut executions) = state.active.lock() {
         executions.remove(&active_key);
     }
-    let report = result.map_err(|_| ApiError {
-        status: StatusCode::CONFLICT,
-        message: "ExecutionCancelled".to_string(),
-    })??;
+    if report.status == execution_core::ExecutionStatus::Cancelled || cancel_token.is_cancelled() {
+        return Err(ApiError {
+            status: StatusCode::CONFLICT,
+            message: "ExecutionCancelled".to_string(),
+        });
+    }
 
     Ok(Json(report))
 }
@@ -217,14 +245,28 @@ async fn cancel_execution(
     if tenant_id.is_empty() {
         return StatusCode::UNAUTHORIZED;
     }
-    let handle = state
+    let token = state
         .active
         .lock()
         .ok()
         .and_then(|mut executions| executions.remove(&execution_key(tenant_id, &execution_id)));
-    match handle {
-        Some(handle) => {
-            handle.abort();
+    if let Some(base_url) = state.ai_runtime_base_url.clone() {
+        let client = state.http_client.clone();
+        let tenant = tenant_id.to_string();
+        let exec_id = execution_id.clone();
+        tokio::spawn(async move {
+            let url = format!("{}/v1/executions/{exec_id}", base_url.trim_end_matches('/'));
+            let _ = client
+                .delete(url)
+                .header("x-trigix-tenant-id", tenant)
+                .timeout(std::time::Duration::from_secs(3))
+                .send()
+                .await;
+        });
+    }
+    match token {
+        Some(token) => {
+            token.cancel();
             StatusCode::NO_CONTENT
         }
         None => StatusCode::NOT_FOUND,
@@ -526,6 +568,57 @@ mod tests {
             .unwrap();
         assert_eq!(cancelled.status(), StatusCode::NO_CONTENT);
         assert_eq!(run.await.unwrap().status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn streaming_cancellation_endpoint_cancels_active_stream() {
+        let app = test_router();
+        let run_app = app.clone();
+        let response = run_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/run-stream")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tenant_id": "tenant-1",
+                            "execution_id": "execution-stream-cancel",
+                            "graph": {
+                                "workflow_version_id": "version-1",
+                                "nodes": [{"id": "delay", "type": "delay", "config": {"seconds": 10}}],
+                                "edges": []
+                            },
+                            "input_json": "{}"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let cancelled = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/executions/execution-stream-cancel")
+                    .header("x-trigix-tenant-id", "tenant-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled.status(), StatusCode::NO_CONTENT);
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains(r#""message":"ExecutionCancelled""#),
+            "expected ExecutionCancelled error frame, got: {text}"
+        );
     }
 
     fn trigger_only_request() -> serde_json::Value {
