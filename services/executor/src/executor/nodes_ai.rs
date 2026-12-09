@@ -515,6 +515,7 @@ mod rag_tests {
 
     fn ctx() -> ExecutionContext {
         ExecutionContext {
+            tenant_id: "tenant-1".into(),
             execution_id: "e1".into(),
             workflow_version_id: "v1".into(),
             input_json: "{\"q\":\"billing\"}".into(),

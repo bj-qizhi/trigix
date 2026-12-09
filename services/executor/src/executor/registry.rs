@@ -1,15 +1,25 @@
 use workflow_core::NodeType;
 
+use crate::approval::ApprovalGate;
+use crate::egress::EgressPolicy;
 use crate::runtime::{ExecutionContext, NodeExecutionResult};
+use std::sync::Arc;
 use workflow_core::Node;
+
+pub(super) struct DispatchDeps<'a> {
+    pub http_client: &'a reqwest::Client,
+    pub internal_client: &'a reqwest::Client,
+    pub egress_policy: &'a EgressPolicy,
+    pub runtime_base_url: Option<&'a str>,
+    pub approval_gate: Option<&'a Arc<ApprovalGate>>,
+}
 
 pub(super) trait NodeHandlerRegistry: Send + Sync {
     fn execute<'a>(
         &'a self,
         node: &'a Node,
         context: &'a ExecutionContext,
-        client: &'a reqwest::Client,
-        runtime_base_url: Option<&'a str>,
+        deps: DispatchDeps<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = NodeExecutionResult> + Send + 'a>>;
 }
 
@@ -21,15 +31,9 @@ impl NodeHandlerRegistry for BuiltinNodeHandlers {
         &'a self,
         node: &'a Node,
         context: &'a ExecutionContext,
-        client: &'a reqwest::Client,
-        runtime_base_url: Option<&'a str>,
+        deps: DispatchDeps<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = NodeExecutionResult> + Send + 'a>> {
-        Box::pin(super::dispatch_builtin(
-            node,
-            context,
-            client,
-            runtime_base_url,
-        ))
+        Box::pin(super::dispatch_builtin(node, context, deps))
     }
 }
 

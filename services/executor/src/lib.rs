@@ -3,6 +3,7 @@
 
 pub mod approval;
 pub mod browser;
+pub mod egress;
 pub mod executor;
 pub mod http;
 pub mod runtime;

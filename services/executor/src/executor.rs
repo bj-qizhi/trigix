@@ -15,10 +15,13 @@ use sqlx::Row as _;
 use workflow_core::{Node, NodeType};
 
 use crate::approval::ApprovalGate;
+use crate::egress::{self, EgressPolicy, MAX_EGRESS_RESPONSE_BYTES};
 use crate::runtime::{ExecutionContext, NodeExecutionResult, NodeExecutor};
 
 mod registry;
-use registry::{runtime_kind, BuiltinNodeHandlers, NodeHandlerRegistry, NodeRuntimeKind};
+use registry::{
+    runtime_kind, BuiltinNodeHandlers, DispatchDeps, NodeHandlerRegistry, NodeRuntimeKind,
+};
 
 // Third-party integration nodes, grouped by domain.
 mod nodes_ai_ext;
@@ -126,19 +129,48 @@ fn node_cache() -> &'static NodeCache {
     })
 }
 
-fn node_cache_key(node: &Node, context: &ExecutionContext) -> String {
-    // Cache key includes node type + node id + config hash + execution input
-    let config_str = node
+fn hash_len_prefixed(hasher: &mut sha2::Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+/// Compute a tenant- and context-isolated cache key for a node.
+///
+/// Returns `None` (disabling cache lookup/store) when `dry_run` is active or
+/// `tenant_id` is empty, failing closed so cross-tenant cache collisions cannot
+/// occur when tenant scope is absent.
+fn node_cache_key(node: &Node, context: &ExecutionContext) -> Option<String> {
+    let tenant_id = context.tenant_id.trim();
+    if context.dry_run || tenant_id.is_empty() {
+        return None;
+    }
+
+    let resolved_config = node
         .config
         .as_ref()
-        .map(|c| c.to_string())
+        .map(|c| resolve_config_strings(c, context).to_string())
         .unwrap_or_default();
-    let raw = format!(
-        "{:?}:{}:{}:{}",
-        node.node_type, node.id, config_str, context.input_json
-    );
-    let hash = sha2::Sha256::digest(raw.as_bytes());
-    hex::encode(hash)
+
+    let mut hasher = sha2::Sha256::new();
+    hash_len_prefixed(&mut hasher, tenant_id.as_bytes());
+    hash_len_prefixed(&mut hasher, context.workflow_version_id.as_bytes());
+    hash_len_prefixed(&mut hasher, format!("{:?}", node.node_type).as_bytes());
+    hash_len_prefixed(&mut hasher, node.id.as_bytes());
+    hash_len_prefixed(&mut hasher, resolved_config.as_bytes());
+    hash_len_prefixed(&mut hasher, context.input_json.as_bytes());
+
+    let sorted_outputs: std::collections::BTreeMap<&str, &str> = context
+        .node_outputs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    hasher.update((sorted_outputs.len() as u64).to_be_bytes());
+    for (k, v) in sorted_outputs {
+        hash_len_prefixed(&mut hasher, k.as_bytes());
+        hash_len_prefixed(&mut hasher, v.as_bytes());
+    }
+
+    Some(hex::encode(hasher.finalize()))
 }
 
 // ── Template resolution ───────────────────────────────────────────────────────
@@ -360,6 +392,8 @@ fn resolve_config_strings(
 #[derive(Clone)]
 pub struct DispatchingNodeExecutor {
     http_client: reqwest::Client,
+    internal_client: reqwest::Client,
+    egress_policy: EgressPolicy,
     ai_runtime_base_url: Option<String>,
     approval_gate: Option<Arc<ApprovalGate>>,
     browser_runtime: Option<BrowserRuntimeClient>,
@@ -367,17 +401,19 @@ pub struct DispatchingNodeExecutor {
 
 impl DispatchingNodeExecutor {
     pub fn new(ai_runtime_base_url: Option<String>) -> Self {
-        // Default timeouts so a hung/unreachable endpoint on a node that didn't
-        // set its own `timeout_secs` can't block its whole parallel level
-        // forever. connect_timeout fails fast on unreachable hosts; the overall
-        // timeout is generous enough for slow LLM / long-poll calls.
-        let http_client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(300))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::with_egress_policy(ai_runtime_base_url, EgressPolicy::from_env())
+    }
+
+    pub fn with_egress_policy(
+        ai_runtime_base_url: Option<String>,
+        egress_policy: EgressPolicy,
+    ) -> Self {
+        let http_client = egress::build_egress_client(&egress_policy);
+        let internal_client = egress::build_internal_client();
         Self {
             http_client,
+            internal_client,
+            egress_policy,
             ai_runtime_base_url,
             approval_gate: None,
             browser_runtime: BrowserRuntimeClient::from_env(),
@@ -414,13 +450,13 @@ impl NodeExecutor for DispatchingNodeExecutor {
             let max_retries = node_config_u64(node, "max_retries").unwrap_or(0).min(5) as u32;
             let timeout_secs = node_config_u64(node, "timeout_secs").filter(|&s| s > 0);
             let cache_ttl_secs = node_config_u64(node, "cache_ttl_secs").filter(|&s| s > 0);
+            let cache_key = cache_ttl_secs.and_then(|_| node_cache_key(node, context));
 
-            // Check node output cache if cache_ttl_secs is configured.
-            if let Some(ttl) = cache_ttl_secs {
-                let cache_key = node_cache_key(node, context);
+            // Check node output cache if cache_ttl_secs is configured and tenant scope is valid.
+            if let (Some(ttl), Some(key)) = (cache_ttl_secs, cache_key.as_deref()) {
                 let hit = {
                     let mut cache = node_cache().lock().unwrap();
-                    cache.get(&cache_key).and_then(|(cached_at, output)| {
+                    cache.get(key).and_then(|(cached_at, output)| {
                         if cached_at.elapsed() < Duration::from_secs(ttl) {
                             Some(output.clone())
                         } else {
@@ -433,30 +469,30 @@ impl NodeExecutor for DispatchingNodeExecutor {
                 }
             }
 
-            // Clone cheaply (reqwest::Client is Arc-backed; ai_runtime_base_url is a small String)
-            let http_client = self.http_client.clone();
-            let ai_base = self.ai_runtime_base_url.clone();
-            let browser_runtime = self.browser_runtime.clone();
-
             let mut last = NodeExecutionResult::failed("Execution not started");
             for attempt in 0..=max_retries {
+                let deps = DispatchDeps {
+                    http_client: &self.http_client,
+                    internal_client: &self.internal_client,
+                    egress_policy: &self.egress_policy,
+                    runtime_base_url: self.ai_runtime_base_url.as_deref(),
+                    approval_gate: self.approval_gate.as_ref(),
+                };
                 last = dispatch_with_timeout(
                     node,
                     context,
-                    &http_client,
-                    ai_base.as_deref(),
-                    browser_runtime.as_ref(),
+                    deps,
+                    self.browser_runtime.as_ref(),
                     timeout_secs,
                 )
                 .await;
                 if last.status == execution_core::NodeStatus::Succeeded {
                     last.retry_count = attempt;
-                    // Store result in cache when cache_ttl_secs is configured.
-                    if cache_ttl_secs.is_some() {
+                    // Store result in cache when cache_ttl_secs is configured and key is valid.
+                    if let Some(key) = cache_key.as_ref() {
                         if let Some(output) = &last.output_json {
-                            let cache_key = node_cache_key(node, context);
                             let mut cache = node_cache().lock().unwrap();
-                            cache.put(cache_key, (Instant::now(), output.clone()));
+                            cache.put(key.clone(), (Instant::now(), output.clone()));
                         }
                     }
                     return last;
@@ -504,8 +540,7 @@ async fn run_blocking(
 async fn dispatch_with_timeout(
     node: &Node,
     context: &ExecutionContext,
-    http_client: &reqwest::Client,
-    ai_runtime_base_url: Option<&str>,
+    deps: DispatchDeps<'_>,
     browser_runtime: Option<&BrowserRuntimeClient>,
     timeout_secs: Option<u64>,
 ) -> NodeExecutionResult {
@@ -532,7 +567,7 @@ async fn dispatch_with_timeout(
         ))
             as std::pin::Pin<Box<dyn std::future::Future<Output = NodeExecutionResult> + Send>>
     } else {
-        handlers.execute(node, context, http_client, ai_runtime_base_url)
+        handlers.execute(node, context, deps)
     };
     match timeout_secs {
         Some(secs) => match tokio::time::timeout(std::time::Duration::from_secs(secs), fut).await {
@@ -543,11 +578,30 @@ async fn dispatch_with_timeout(
     }
 }
 
+fn is_non_http_or_operator_external_node(node_type: &NodeType) -> bool {
+    matches!(
+        node_type,
+        NodeType::Agent
+            | NodeType::Rag
+            | NodeType::RagIngest
+            | NodeType::Desktop
+            | NodeType::SubWorkflow
+            | NodeType::ForEach
+            | NodeType::Database
+            | NodeType::Mysql
+            | NodeType::Sqlserver
+            | NodeType::Redis
+            | NodeType::Ftp
+            | NodeType::Sftp
+            | NodeType::Ssh
+            | NodeType::Imap
+    )
+}
+
 async fn dispatch_builtin(
     node: &Node,
     context: &ExecutionContext,
-    http_client: &reqwest::Client,
-    ai_runtime_base_url: Option<&str>,
+    deps: DispatchDeps<'_>,
 ) -> NodeExecutionResult {
     if context.dry_run && runtime_kind(&node.node_type) == NodeRuntimeKind::External {
         return NodeExecutionResult::succeeded(
@@ -555,15 +609,46 @@ async fn dispatch_builtin(
                 .to_string(),
         );
     }
+
+    // Close hyper's literal-IP bypass of `reqwest::dns::Resolve` across all
+    // external HTTP integration nodes. Hostname-based URLs are checked by
+    // `EgressDnsResolver` at connect time (after node config validation).
+    if runtime_kind(&node.node_type) == NodeRuntimeKind::External
+        && !is_non_http_or_operator_external_node(&node.node_type)
+        && !matches!(
+            node.node_type,
+            NodeType::Http
+                | NodeType::Graphql
+                | NodeType::Webhook
+                | NodeType::Custom
+                | NodeType::Rss
+        )
+    {
+        if let Some(raw_cfg) = node.config.as_ref() {
+            let resolved_cfg = resolve_config_strings(raw_cfg, context);
+            if let Err(reason) =
+                egress::reject_disallowed_literal_ip_urls(&resolved_cfg, deps.egress_policy)
+            {
+                return NodeExecutionResult::failed(reason);
+            }
+        }
+    }
+
+    let http_client = deps.http_client;
+    let internal_client = deps.internal_client;
+    let egress_policy = deps.egress_policy;
+    let ai_runtime_base_url = deps.runtime_base_url;
+    let approval_gate = deps.approval_gate;
+
     match node.node_type {
         NodeType::Trigger => execute_trigger(context),
-        NodeType::Http => execute_http(node, context, http_client).await,
-        NodeType::Agent => execute_agent(node, context, http_client, ai_runtime_base_url).await,
-        NodeType::Rag => execute_rag(node, context, http_client, ai_runtime_base_url).await,
+        NodeType::Http => execute_http(node, context, http_client, egress_policy).await,
+        NodeType::Agent => execute_agent(node, context, internal_client, ai_runtime_base_url).await,
+        NodeType::Rag => execute_rag(node, context, internal_client, ai_runtime_base_url).await,
         NodeType::RagIngest => {
-            execute_rag_ingest(node, context, http_client, ai_runtime_base_url).await
+            execute_rag_ingest(node, context, internal_client, ai_runtime_base_url).await
         }
-        NodeType::Custom => execute_custom(node, context, http_client).await,
+        NodeType::Custom => execute_custom(node, context, http_client, egress_policy).await,
         NodeType::Desktop => NodeExecutionResult::failed(
             "Desktop actions must be dispatched by the Platform command gateway",
         ),
@@ -584,7 +669,16 @@ async fn dispatch_builtin(
         NodeType::Sort => execute_sort(node, context),
         NodeType::Transform => execute_transform(node, context),
         NodeType::Delay => execute_delay(node).await,
-        NodeType::SubWorkflow => execute_sub_workflow(node, context, ai_runtime_base_url).await,
+        NodeType::SubWorkflow => {
+            execute_sub_workflow(
+                node,
+                context,
+                ai_runtime_base_url,
+                egress_policy,
+                approval_gate,
+            )
+            .await
+        }
         NodeType::Assert => execute_assert(node, context),
         NodeType::Catch => execute_catch(node, context),
         NodeType::FanOut => execute_fan_out(context),
@@ -598,7 +692,7 @@ async fn dispatch_builtin(
         NodeType::Extract => execute_extract(node, context),
         NodeType::Merge => execute_merge(node, context),
         NodeType::Loop => execute_loop(node, context),
-        NodeType::Graphql => execute_graphql(node, context, http_client).await,
+        NodeType::Graphql => execute_graphql(node, context, http_client, egress_policy).await,
         NodeType::Validate => execute_validate(node, context),
         NodeType::Note => NodeExecutionResult::succeeded(serde_json::json!({}).to_string()),
         NodeType::Claude => execute_claude(node, context, http_client).await,
@@ -612,12 +706,21 @@ async fn dispatch_builtin(
         NodeType::Rename => execute_rename(node, context),
         NodeType::Format => execute_format(node, context),
         NodeType::Github => execute_github(node, context, http_client).await,
-        NodeType::Webhook => execute_webhook_send(node, context, http_client).await,
+        NodeType::Webhook => execute_webhook_send(node, context, http_client, egress_policy).await,
         NodeType::Jira => execute_jira(node, context, http_client).await,
         NodeType::Notion => execute_notion(node, context, http_client).await,
         NodeType::Linear => execute_linear(node, context, http_client).await,
         NodeType::Airtable => execute_airtable(node, context, http_client).await,
-        NodeType::ForEach => execute_for_each(node, context, ai_runtime_base_url).await,
+        NodeType::ForEach => {
+            execute_for_each(
+                node,
+                context,
+                ai_runtime_base_url,
+                egress_policy,
+                approval_gate,
+            )
+            .await
+        }
         NodeType::Discord => execute_discord(node, context, http_client).await,
         NodeType::Teams => execute_teams(node, context, http_client).await,
         NodeType::Sheets => execute_sheets(node, context, http_client).await,
@@ -736,7 +839,7 @@ async fn dispatch_builtin(
         NodeType::SpeechToText => execute_speech_to_text(node, context, http_client).await,
         NodeType::Tts => execute_tts(node, context, http_client).await,
         NodeType::HtmlExtract => execute_html_extract(node, context).await,
-        NodeType::Rss => execute_rss(node, context, http_client).await,
+        NodeType::Rss => execute_rss(node, context, http_client, egress_policy).await,
         NodeType::Mysql => execute_mysql(node, context).await,
         NodeType::Snowflake => execute_snowflake(node, context, http_client).await,
         NodeType::Bigquery => execute_bigquery(node, context, http_client).await,
@@ -829,6 +932,7 @@ async fn execute_http(
     node: &Node,
     context: &ExecutionContext,
     client: &reqwest::Client,
+    egress_policy: &EgressPolicy,
 ) -> NodeExecutionResult {
     let raw_config = match node.config.as_ref() {
         Some(c) => c,
@@ -844,6 +948,9 @@ async fn execute_http(
         Some(u) => u.to_string(),
         None => return NodeExecutionResult::failed("Http node config missing 'url'"),
     };
+    if let Err(reason) = egress::validate_url(&url, egress_policy).await {
+        return NodeExecutionResult::failed(format!("Http node {reason}"));
+    }
 
     let method = config
         .get("method")
@@ -882,6 +989,9 @@ async fn execute_http(
                 Some(u) if !u.is_empty() => u,
                 _ => return NodeExecutionResult::failed("OAuth2 node missing 'oauth2_token_url'"),
             };
+            if let Err(reason) = egress::validate_url(token_url, egress_policy).await {
+                return NodeExecutionResult::failed(format!("OAuth2 token endpoint {reason}"));
+            }
             let scope = config
                 .get("oauth2_scope")
                 .and_then(|v| v.as_str())
@@ -903,7 +1013,9 @@ async fn execute_http(
                 }
             };
             let token_status = token_resp.status();
-            let token_body = token_resp.text().await.unwrap_or_default();
+            let token_body = egress::read_bounded_text(token_resp, MAX_EGRESS_RESPONSE_BYTES)
+                .await
+                .unwrap_or_default();
             if !token_status.is_success() {
                 return NodeExecutionResult::failed(format!(
                     "OAuth2 token endpoint {token_status}: {token_body}"
@@ -963,7 +1075,7 @@ async fn execute_http(
                     )
                 })
                 .collect();
-            match response.text().await {
+            match egress::read_bounded_text(response, MAX_EGRESS_RESPONSE_BYTES).await {
                 Ok(body_text) => {
                     let body_val: serde_json::Value = serde_json::from_str(&body_text)
                         .unwrap_or(serde_json::Value::String(body_text.clone()));
@@ -979,7 +1091,7 @@ async fn execute_http(
                         NodeExecutionResult::failed(format!("HTTP {status_code}: {body_text}"))
                     }
                 }
-                Err(e) => NodeExecutionResult::failed(format!("Failed to read response: {e}")),
+                Err(e) => NodeExecutionResult::failed(e),
             }
         }
         Err(e) => NodeExecutionResult::failed(format!("HTTP request failed: {e}")),
@@ -1095,6 +1207,8 @@ async fn execute_sub_workflow(
     node: &Node,
     context: &ExecutionContext,
     ai_runtime_base_url: Option<&str>,
+    egress_policy: &EgressPolicy,
+    approval_gate: Option<&Arc<ApprovalGate>>,
 ) -> NodeExecutionResult {
     let config = match node.config.as_ref() {
         Some(c) => c,
@@ -1126,9 +1240,16 @@ async fn execute_sub_workflow(
     };
 
     let sub_execution_id = format!("{}:sub:{}", context.execution_id, node.id);
-    let sub_executor = DispatchingNodeExecutor::new(ai_runtime_base_url.map(str::to_owned));
+    let mut sub_executor = DispatchingNodeExecutor::with_egress_policy(
+        ai_runtime_base_url.map(str::to_owned),
+        egress_policy.clone(),
+    );
+    if let Some(gate) = approval_gate {
+        sub_executor = sub_executor.with_approval_gate(Arc::clone(gate));
+    }
 
-    match crate::runtime::run_workflow(
+    match crate::runtime::run_workflow_for_tenant(
+        &context.tenant_id,
         &sub_execution_id,
         &sub_graph,
         sub_input,
@@ -1168,19 +1289,81 @@ fn is_truthy(s: &str) -> bool {
     !matches!(s, "" | "false" | "null" | "0" | "[]" | "{}")
 }
 
+/// Parse and validate a SQL node's `query` and optional `params` array.
+///
+/// Rejects `{{...}}` template interpolation inside `query` so untrusted
+/// workflow inputs must be bound as typed parameters (`params`) rather than
+/// spliced into raw SQL strings.
+pub(super) fn prepare_sql_query(
+    config: &serde_json::Value,
+    context: &ExecutionContext,
+    node_label: &str,
+    placeholder_hint: &str,
+) -> Result<(String, Vec<serde_json::Value>), String> {
+    let query_str = match config.get("query").and_then(|v| v.as_str()) {
+        Some(q) if !q.trim().is_empty() => q.to_string(),
+        _ => return Err(format!("{node_label} missing 'query'")),
+    };
+
+    if query_str.contains("{{") {
+        return Err(format!(
+            "{node_label} query must not interpolate '{{{{...}}}}' templates; use {placeholder_hint} placeholders with a 'params' array instead"
+        ));
+    }
+
+    let params = match config.get("params") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(raw_params) => {
+            let resolved = resolve_config_strings(raw_params, context);
+            match json_array_or_parse(&resolved) {
+                serde_json::Value::Array(items) => items,
+                _ => return Err(format!("{node_label} 'params' must be a JSON array")),
+            }
+        }
+    };
+
+    Ok((query_str, params))
+}
+
+fn bind_pg_param<'q>(
+    query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    val: serde_json::Value,
+) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    match val {
+        serde_json::Value::Null => query.bind(Option::<String>::None),
+        serde_json::Value::Bool(b) => query.bind(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                query.bind(i)
+            } else if let Some(f) = n.as_f64() {
+                query.bind(f)
+            } else {
+                query.bind(n.to_string())
+            }
+        }
+        serde_json::Value::String(s) => query.bind(s),
+        other => query.bind(sqlx::types::Json(other)),
+    }
+}
+
 async fn execute_database(node: &Node, context: &ExecutionContext) -> NodeExecutionResult {
     let config = match node.config.as_ref() {
         Some(c) => c,
         None => return NodeExecutionResult::failed("Database node requires config"),
     };
     let url = match config.get("url").and_then(|v| v.as_str()) {
-        Some(u) => resolve_template(u, context),
-        None => return NodeExecutionResult::failed("Database node missing 'url'"),
+        Some(u) if !u.trim().is_empty() => resolve_template(u, context),
+        _ => return NodeExecutionResult::failed("Database node missing 'url'"),
     };
-    let query_str = match config.get("query").and_then(|v| v.as_str()) {
-        Some(q) => resolve_template(q, context),
-        None => return NodeExecutionResult::failed("Database node missing 'query'"),
+    let (query_str, params) = match prepare_sql_query(config, context, "Database node", "$1, $2") {
+        Ok(pair) => pair,
+        Err(e) => return NodeExecutionResult::failed(e),
     };
+    if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
+        return NodeExecutionResult::failed(
+            "Database node 'url' must use postgres:// or postgresql://",
+        );
+    }
 
     let pool = match sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
@@ -1193,10 +1376,17 @@ async fn execute_database(node: &Node, context: &ExecutionContext) -> NodeExecut
     };
 
     let trimmed = query_str.trim().to_ascii_uppercase();
-    let is_select = trimmed.starts_with("SELECT") || trimmed.starts_with("WITH");
+    let returns_rows = trimmed.starts_with("SELECT")
+        || trimmed.starts_with("WITH")
+        || trimmed.contains(" RETURNING ");
 
-    if is_select {
-        match sqlx::query(&query_str).fetch_all(&pool).await {
+    let mut bound_query = sqlx::query(&query_str);
+    for param in params {
+        bound_query = bind_pg_param(bound_query, param);
+    }
+
+    if returns_rows {
+        match bound_query.fetch_all(&pool).await {
             Ok(rows) => {
                 let json_rows: Vec<serde_json::Value> = rows
                     .iter()
@@ -1227,7 +1417,7 @@ async fn execute_database(node: &Node, context: &ExecutionContext) -> NodeExecut
             Err(e) => NodeExecutionResult::failed(format!("DB query error: {e}")),
         }
     } else {
-        match sqlx::query(&query_str).execute(&pool).await {
+        match bound_query.execute(&pool).await {
             Ok(result) => NodeExecutionResult::succeeded(
                 serde_json::json!({ "rows_affected": result.rows_affected() }).to_string(),
             ),
@@ -1246,9 +1436,8 @@ fn execute_code(node: &Node, context: &ExecutionContext) -> NodeExecutionResult 
         None => return NodeExecutionResult::failed("Code node requires 'script' config"),
     };
 
-    // Resolve {{...}} template expressions inside the script before execution.
-    let resolved_script = resolve_template(script, context);
-
+    // Never template-interpolate untrusted workflow values into Rhai source:
+    // `input` and `nodes` are exposed as typed Rhai scope variables below.
     let mut engine = rhai::Engine::new();
     engine.set_max_operations(100_000);
     engine.set_max_string_size(1_000_000);
@@ -1275,7 +1464,7 @@ fn execute_code(node: &Node, context: &ExecutionContext) -> NodeExecutionResult 
     }
     scope.push("nodes", rhai::Dynamic::from(nodes_map));
 
-    match engine.eval_with_scope::<rhai::Dynamic>(&mut scope, &resolved_script) {
+    match engine.eval_with_scope::<rhai::Dynamic>(&mut scope, script) {
         Ok(result) => match rhai::serde::from_dynamic::<serde_json::Value>(&result) {
             Ok(json_val) => NodeExecutionResult::succeeded(json_val.to_string()),
             Err(e) => NodeExecutionResult::failed(format!("Code result not serializable: {e}")),
@@ -1487,6 +1676,7 @@ async fn execute_graphql(
     node: &Node,
     context: &ExecutionContext,
     http_client: &reqwest::Client,
+    egress_policy: &EgressPolicy,
 ) -> NodeExecutionResult {
     let config = match node.config.as_ref() {
         Some(c) => c,
@@ -1500,6 +1690,9 @@ async fn execute_graphql(
         Some(q) => resolve_template(q, context),
         None => return NodeExecutionResult::failed("GraphQL node missing 'query'"),
     };
+    if let Err(reason) = egress::validate_url(&url, egress_policy).await {
+        return NodeExecutionResult::failed(format!("GraphQL node {reason}"));
+    }
 
     // Resolve variables template
     let variables: serde_json::Value = if let Some(vars) = config.get("variables") {
@@ -1538,21 +1731,24 @@ async fn execute_graphql(
     match builder.send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            match resp.json::<serde_json::Value>().await {
-                Ok(json) => {
-                    let has_errors = json.get("errors").map(|e| !e.is_null()).unwrap_or(false);
-                    if has_errors {
-                        NodeExecutionResult::failed(format!(
-                            "GraphQL errors: {}",
-                            json.get("errors").unwrap_or(&serde_json::Value::Null)
-                        ))
-                    } else {
-                        NodeExecutionResult::succeeded(json.to_string())
+            match egress::read_bounded_text(resp, MAX_EGRESS_RESPONSE_BYTES).await {
+                Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(json) => {
+                        let has_errors = json.get("errors").map(|e| !e.is_null()).unwrap_or(false);
+                        if has_errors {
+                            NodeExecutionResult::failed(format!(
+                                "GraphQL errors: {}",
+                                json.get("errors").unwrap_or(&serde_json::Value::Null)
+                            ))
+                        } else {
+                            NodeExecutionResult::succeeded(json.to_string())
+                        }
                     }
-                }
-                Err(e) => NodeExecutionResult::failed(format!(
-                    "GraphQL response parse error ({status}): {e}"
-                )),
+                    Err(e) => NodeExecutionResult::failed(format!(
+                        "GraphQL response parse error ({status}): {e}"
+                    )),
+                },
+                Err(e) => NodeExecutionResult::failed(format!("GraphQL {e}")),
             }
         }
         Err(e) => NodeExecutionResult::failed(format!("GraphQL request failed: {e}")),
@@ -1612,6 +1808,8 @@ async fn execute_for_each(
     node: &Node,
     context: &ExecutionContext,
     ai_runtime_base_url: Option<&str>,
+    egress_policy: &EgressPolicy,
+    approval_gate: Option<&Arc<ApprovalGate>>,
 ) -> NodeExecutionResult {
     let cfg = match node.config.as_ref() {
         Some(c) => c,
@@ -1664,6 +1862,7 @@ async fn execute_for_each(
         .unwrap_or(10) as usize;
     let total = items.len();
     let ai_base = ai_runtime_base_url.map(str::to_owned);
+    let tenant_id = context.tenant_id.clone();
 
     // Process items in batches of max_concurrency
     let mut all_results: Vec<serde_json::Value> = Vec::with_capacity(total);
@@ -1675,12 +1874,20 @@ async fn execute_for_each(
                 let sub_graph = sub_graph.clone();
                 let item = item.clone();
                 let ai_base = ai_base.clone();
+                let egress_policy = egress_policy.clone();
+                let approval_gate = approval_gate.cloned();
+                let tenant_id = tenant_id.clone();
                 let exec_id = format!("{}:foreach:{}:{i}", context.execution_id, node.id);
                 let input_key = input_key.to_owned();
                 async move {
                     let item_input = serde_json::json!({ input_key: item }).to_string();
-                    let executor = DispatchingNodeExecutor::new(ai_base);
-                    match crate::runtime::run_workflow(
+                    let mut executor =
+                        DispatchingNodeExecutor::with_egress_policy(ai_base, egress_policy);
+                    if let Some(gate) = approval_gate {
+                        executor = executor.with_approval_gate(gate);
+                    }
+                    match crate::runtime::run_workflow_for_tenant(
+                        &tenant_id,
                         &exec_id,
                         &sub_graph,
                         item_input,

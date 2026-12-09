@@ -12,6 +12,7 @@ mod tests {
 
     fn make_context(input_json: &str) -> ExecutionContext {
         ExecutionContext {
+            tenant_id: "tenant-1".into(),
             execution_id: "exec-1".to_string(),
             workflow_version_id: "ver-1".to_string(),
             input_json: input_json.to_string(),
@@ -1595,7 +1596,8 @@ mod tests {
         };
         let ctx = make_context("{}");
         let client = reqwest::Client::new();
-        let result = execute_webhook_send(&node, &ctx, &client).await;
+        let result =
+            execute_webhook_send(&node, &ctx, &client, &EgressPolicy::default_deny()).await;
         assert_eq!(result.status, execution_core::NodeStatus::Failed);
         assert!(result.error.as_deref().unwrap_or("").contains("url"));
     }
@@ -1609,13 +1611,15 @@ mod tests {
         };
         let ctx = make_context("{}");
         let client = reqwest::Client::new();
-        let result = execute_webhook_send(&node, &ctx, &client).await;
+        let result =
+            execute_webhook_send(&node, &ctx, &client, &EgressPolicy::default_deny()).await;
         assert_eq!(result.status, execution_core::NodeStatus::Failed);
     }
 
     #[test]
     fn ctx_variables_resolve_in_transform() {
         let ctx = ExecutionContext {
+            tenant_id: "tenant-1".into(),
             execution_id: "exec-abc123".to_string(),
             workflow_version_id: "ver-xyz789".to_string(),
             input_json: "{}".to_string(),
@@ -1769,7 +1773,7 @@ mod tests {
             node_type: NodeType::ForEach,
             config: Some(serde_json::json!({ "items": "{{input.items}}" })),
         };
-        let result = execute_for_each(&node, &ctx, None).await;
+        let result = execute_for_each(&node, &ctx, None, &EgressPolicy::default_deny(), None).await;
         assert!(result.error.as_deref().unwrap_or("").contains("_graph"));
     }
 
@@ -1781,7 +1785,7 @@ mod tests {
             node_type: NodeType::ForEach,
             config: Some(serde_json::json!({ "items": "{{input.items}}" })),
         };
-        let result = execute_for_each(&node, &ctx, None).await;
+        let result = execute_for_each(&node, &ctx, None, &EgressPolicy::default_deny(), None).await;
         assert_eq!(result.status, execution_core::NodeStatus::Succeeded);
         let out: serde_json::Value =
             serde_json::from_str(result.output_json.as_deref().unwrap()).unwrap();
@@ -1797,7 +1801,7 @@ mod tests {
             node_type: NodeType::ForEach,
             config: Some(serde_json::json!({ "items": "{{input.items}}" })),
         };
-        let result = execute_for_each(&node, &ctx, None).await;
+        let result = execute_for_each(&node, &ctx, None, &EgressPolicy::default_deny(), None).await;
         assert_eq!(result.status, execution_core::NodeStatus::Failed);
     }
 
@@ -2241,6 +2245,7 @@ mod tests_262_265 {
 
     fn ctx() -> ExecutionContext {
         ExecutionContext {
+            tenant_id: "tenant-1".into(),
             execution_id: "e1".into(),
             workflow_version_id: "v1".into(),
             input_json: "{}".into(),
@@ -2429,6 +2434,7 @@ mod tests_266_269 {
 
     fn ctx() -> ExecutionContext {
         ExecutionContext {
+            tenant_id: "tenant-1".into(),
             execution_id: "e1".into(),
             workflow_version_id: "v1".into(),
             input_json: "{}".into(),
@@ -2559,6 +2565,7 @@ mod tests_270_273 {
 
     fn ctx() -> ExecutionContext {
         ExecutionContext {
+            tenant_id: "tenant-1".into(),
             execution_id: "e1".into(),
             workflow_version_id: "v1".into(),
             input_json: "{}".into(),
@@ -2693,6 +2700,7 @@ mod cn_llm_tests {
 
     fn ctx() -> ExecutionContext {
         ExecutionContext {
+            tenant_id: "tenant-1".into(),
             execution_id: "e1".into(),
             workflow_version_id: "v1".into(),
             input_json: "{}".into(),
@@ -2791,5 +2799,459 @@ mod cn_llm_tests {
         };
         let r = execute_openai_compat(&n, &ctx(), &c).await;
         assert!(r.error.is_some());
+    }
+}
+
+#[cfg(test)]
+mod p0_2_security_tests {
+    use super::super::*;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use std::net::SocketAddr;
+    use tokio::net::TcpListener;
+    use workflow_core::NodeType;
+
+    fn ctx_for(tenant_id: &str, input_json: &str) -> ExecutionContext {
+        ExecutionContext {
+            tenant_id: tenant_id.to_string(),
+            execution_id: "exec-sec-1".to_string(),
+            workflow_version_id: "ver-sec-1".to_string(),
+            input_json: input_json.to_string(),
+            node_outputs: Default::default(),
+            dry_run: false,
+        }
+    }
+
+    async fn spawn_test_server() -> SocketAddr {
+        let app = Router::new()
+            .route(
+                "/ok",
+                get(|| async { Json(serde_json::json!({"ok": true, "source": "local"})) }),
+            )
+            .route(
+                "/redir",
+                get(|| async {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(
+                            axum::http::header::LOCATION,
+                            "http://169.254.169.254/latest/meta-data/",
+                        )],
+                        "redirecting",
+                    )
+                }),
+            )
+            .route(
+                "/graphql",
+                post(|| async { Json(serde_json::json!({"data": {"hello": "world"}})) }),
+            )
+            .route(
+                "/webhook",
+                post(|| async { Json(serde_json::json!({"received": true})) }),
+            )
+            .route(
+                "/custom",
+                post(|| async { Json(serde_json::json!({"output_json": r#"{"custom":"ok"}"#})) }),
+            )
+            .route(
+                "/v1/nodes/agent",
+                post(|| async {
+                    Json(serde_json::json!({"output_json": r#"{"text":"agent ok"}"#}))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn egress_default_deny_blocks_http_graphql_webhook_custom_rss() {
+        let executor =
+            DispatchingNodeExecutor::with_egress_policy(None, EgressPolicy::default_deny());
+        let ctx = ctx_for("tenant-a", "{}");
+
+        let cases = [
+            Node {
+                id: "h".into(),
+                node_type: NodeType::Http,
+                config: Some(serde_json::json!({"url": "https://example.com/a", "method": "GET"})),
+            },
+            Node {
+                id: "g".into(),
+                node_type: NodeType::Graphql,
+                config: Some(
+                    serde_json::json!({"url": "https://example.com/gql", "query": "{ a }"}),
+                ),
+            },
+            Node {
+                id: "w".into(),
+                node_type: NodeType::Webhook,
+                config: Some(serde_json::json!({"url": "https://example.com/hook"})),
+            },
+            Node {
+                id: "c".into(),
+                node_type: NodeType::Custom,
+                config: Some(serde_json::json!({"endpoint": "https://example.com/custom"})),
+            },
+            Node {
+                id: "r".into(),
+                node_type: NodeType::Rss,
+                config: Some(serde_json::json!({"url": "https://example.com/feed.xml"})),
+            },
+        ];
+
+        for node in cases {
+            let res = executor.execute(&node, &ctx).await;
+            assert_eq!(res.status, execution_core::NodeStatus::Failed);
+            assert!(
+                res.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("outbound HTTP is disabled"),
+                "{:?} error was {:?}",
+                node.node_type,
+                res.error
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn egress_allow_public_blocks_ssrf_and_integration_literal_ips() {
+        let executor =
+            DispatchingNodeExecutor::with_egress_policy(None, EgressPolicy::allow_public_only());
+        let ctx = ctx_for("tenant-a", "{}");
+
+        let ssrf_nodes = [
+            Node {
+                id: "h1".into(),
+                node_type: NodeType::Http,
+                config: Some(
+                    serde_json::json!({"url": "http://169.254.169.254/latest/meta-data/", "method": "GET"}),
+                ),
+            },
+            Node {
+                id: "h2".into(),
+                node_type: NodeType::Http,
+                config: Some(
+                    serde_json::json!({"url": "http://[::ffff:127.0.0.1]:8080/", "method": "GET"}),
+                ),
+            },
+            Node {
+                id: "h3".into(),
+                node_type: NodeType::Http,
+                config: Some(serde_json::json!({
+                    "url": "https://1.1.1.1/api",
+                    "method": "GET",
+                    "auth_type": "oauth2",
+                    "oauth2_token_url": "http://169.254.169.254/token"
+                })),
+            },
+            Node {
+                id: "g1".into(),
+                node_type: NodeType::Graphql,
+                config: Some(
+                    serde_json::json!({"url": "http://127.0.0.1:8080/graphql", "query": "{ a }"}),
+                ),
+            },
+            Node {
+                id: "w1".into(),
+                node_type: NodeType::Webhook,
+                config: Some(serde_json::json!({"url": "http://localhost:38080/internal"})),
+            },
+            Node {
+                id: "c1".into(),
+                node_type: NodeType::Custom,
+                config: Some(serde_json::json!({"endpoint": "http://10.0.0.5:9000/run"})),
+            },
+            // Integration node with literal metadata IP must also be rejected before dispatch.
+            Node {
+                id: "jira1".into(),
+                node_type: NodeType::Jira,
+                config: Some(serde_json::json!({
+                    "base_url": "http://169.254.169.254",
+                    "email": "a@b.com",
+                    "token": "tok",
+                    "endpoint": "/latest/meta-data"
+                })),
+            },
+        ];
+
+        for node in ssrf_nodes {
+            let res = executor.execute(&node, &ctx).await;
+            assert_eq!(res.status, execution_core::NodeStatus::Failed);
+            assert!(
+                res.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("outbound HTTP blocked"),
+                "{} error was {:?}",
+                node.id,
+                res.error
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn egress_allowlist_allows_local_server_blocks_redirects_and_agent_uses_internal_client()
+    {
+        let addr = spawn_test_server().await;
+        let base = format!("http://{addr}");
+        let ctx = ctx_for("tenant-a", r#"{"hello":"world"}"#);
+
+        // Allowlisted host succeeds for Http, Graphql, Webhook, Custom
+        let allow_exec = DispatchingNodeExecutor::with_egress_policy(
+            None,
+            EgressPolicy::with_allow_hosts(["127.0.0.1"]),
+        );
+
+        let http_ok = Node {
+            id: "http_ok".into(),
+            node_type: NodeType::Http,
+            config: Some(serde_json::json!({"url": format!("{base}/ok"), "method": "GET"})),
+        };
+        let r = allow_exec.execute(&http_ok, &ctx).await;
+        assert_eq!(
+            r.status,
+            execution_core::NodeStatus::Succeeded,
+            "{:?}",
+            r.error
+        );
+
+        // Redirects are NEVER followed (prevents 302 -> 169.254.169.254 SSRF bypass)
+        let http_redir = Node {
+            id: "http_redir".into(),
+            node_type: NodeType::Http,
+            config: Some(serde_json::json!({
+                "url": format!("{base}/redir"),
+                "method": "GET",
+                "fail_on_error": false
+            })),
+        };
+        let r_redir = allow_exec.execute(&http_redir, &ctx).await;
+        assert_eq!(r_redir.status, execution_core::NodeStatus::Succeeded);
+        let redir_out: serde_json::Value =
+            serde_json::from_str(r_redir.output_json.as_deref().unwrap()).unwrap();
+        assert_eq!(redir_out["status"], 302);
+
+        let gql_ok = Node {
+            id: "gql_ok".into(),
+            node_type: NodeType::Graphql,
+            config: Some(
+                serde_json::json!({"url": format!("{base}/graphql"), "query": "{ hello }"}),
+            ),
+        };
+        assert_eq!(
+            allow_exec.execute(&gql_ok, &ctx).await.status,
+            execution_core::NodeStatus::Succeeded
+        );
+
+        let wh_ok = Node {
+            id: "wh_ok".into(),
+            node_type: NodeType::Webhook,
+            config: Some(serde_json::json!({"url": format!("{base}/webhook")})),
+        };
+        assert_eq!(
+            allow_exec.execute(&wh_ok, &ctx).await.status,
+            execution_core::NodeStatus::Succeeded
+        );
+
+        let custom_ok = Node {
+            id: "custom_ok".into(),
+            node_type: NodeType::Custom,
+            config: Some(serde_json::json!({"endpoint": format!("{base}/custom")})),
+        };
+        assert_eq!(
+            allow_exec.execute(&custom_ok, &ctx).await.status,
+            execution_core::NodeStatus::Succeeded
+        );
+
+        // Operator-configured AI_RUNTIME_BASE_URL still works even under default-deny external egress.
+        let agent_exec =
+            DispatchingNodeExecutor::with_egress_policy(Some(base), EgressPolicy::default_deny());
+        let agent_node = Node {
+            id: "agent_ok".into(),
+            node_type: NodeType::Agent,
+            config: Some(serde_json::json!({"system_prompt": "hi"})),
+        };
+        let agent_res = agent_exec.execute(&agent_node, &ctx).await;
+        assert_eq!(
+            agent_res.status,
+            execution_core::NodeStatus::Succeeded,
+            "{:?}",
+            agent_res.error
+        );
+    }
+
+    #[tokio::test]
+    async fn database_and_mysql_enforce_parameterized_queries() {
+        let executor =
+            DispatchingNodeExecutor::with_egress_policy(None, EgressPolicy::default_deny());
+        let ctx = ctx_for("tenant-a", r#"{"status":"active","limit":10}"#);
+
+        // Reject raw {{...}} interpolation in Postgres query
+        let unsafe_pg = Node {
+            id: "db1".into(),
+            node_type: NodeType::Database,
+            config: Some(serde_json::json!({
+                "url": "postgres://user:pass@localhost/db",
+                "query": "SELECT * FROM users WHERE status = '{{input.status}}'"
+            })),
+        };
+        let r = executor.execute(&unsafe_pg, &ctx).await;
+        assert_eq!(r.status, execution_core::NodeStatus::Failed);
+        assert!(r.error.as_deref().unwrap_or("").contains("params"));
+
+        // Reject raw {{...}} interpolation in MySQL query
+        let unsafe_mysql = Node {
+            id: "my1".into(),
+            node_type: NodeType::Mysql,
+            config: Some(serde_json::json!({
+                "url": "mysql://user:pass@localhost/db",
+                "query": "SELECT * FROM users WHERE status = '{{input.status}}'"
+            })),
+        };
+        let rm = executor.execute(&unsafe_mysql, &ctx).await;
+        assert_eq!(rm.status, execution_core::NodeStatus::Failed);
+        assert!(rm.error.as_deref().unwrap_or("").contains("params"));
+
+        // Reject non-array params
+        let bad_params = Node {
+            id: "db2".into(),
+            node_type: NodeType::Database,
+            config: Some(serde_json::json!({
+                "url": "postgres://user:pass@localhost/db",
+                "query": "SELECT * FROM users WHERE status = $1",
+                "params": {"status": "active"}
+            })),
+        };
+        let rb = executor.execute(&bad_params, &ctx).await;
+        assert_eq!(rb.status, execution_core::NodeStatus::Failed);
+        assert!(rb.error.as_deref().unwrap_or("").contains("JSON array"));
+
+        // Reject invalid scheme
+        let bad_scheme = Node {
+            id: "db3".into(),
+            node_type: NodeType::Database,
+            config: Some(serde_json::json!({
+                "url": "http://169.254.169.254/db",
+                "query": "SELECT 1"
+            })),
+        };
+        let rs = executor.execute(&bad_scheme, &ctx).await;
+        assert_eq!(rs.status, execution_core::NodeStatus::Failed);
+        assert!(rs.error.as_deref().unwrap_or("").contains("postgres://"));
+
+        // Valid parameterized query resolves template values inside `params`
+        let cfg = serde_json::json!({
+            "query": "SELECT * FROM users WHERE status = $1 LIMIT $2",
+            "params": ["{{input.status}}", 10, true, null]
+        });
+        let (q, params) = prepare_sql_query(&cfg, &ctx, "Database node", "$1, $2").unwrap();
+        assert_eq!(q, "SELECT * FROM users WHERE status = $1 LIMIT $2");
+        assert_eq!(
+            params,
+            vec![
+                serde_json::json!("active"),
+                serde_json::json!(10),
+                serde_json::json!(true),
+                serde_json::Value::Null
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn code_node_prevents_template_injection_into_rhai_source() {
+        let executor = DispatchingNodeExecutor::new(None);
+        let ctx = ctx_for("tenant-a", r#"{"name":"\"; 1/0; \""}"#);
+        let node = Node {
+            id: "code_safe".into(),
+            node_type: NodeType::Code,
+            config: Some(serde_json::json!({
+                "script": r#"#{ literal: "{{input.name}}", from_scope: input["name"] }"#
+            })),
+        };
+        let res = executor.execute(&node, &ctx).await;
+        assert_eq!(
+            res.status,
+            execution_core::NodeStatus::Succeeded,
+            "{:?}",
+            res.error
+        );
+        let out: serde_json::Value =
+            serde_json::from_str(res.output_json.as_deref().unwrap()).unwrap();
+        assert_eq!(out["literal"], "{{input.name}}");
+        assert_eq!(out["from_scope"], "\"; 1/0; \"");
+    }
+
+    #[tokio::test]
+    async fn node_cache_isolates_tenants_and_upstream_outputs() {
+        let node = Node {
+            id: "cached_transform".into(),
+            node_type: NodeType::Transform,
+            config: Some(serde_json::json!({
+                "cache_ttl_secs": 60,
+                "template": { "val": "{{prev.val}}" }
+            })),
+        };
+
+        // Empty tenant_id and dry_run fail closed (never produce a cache key).
+        let empty_tenant = ctx_for("", r#"{"x":1}"#);
+        assert!(node_cache_key(&node, &empty_tenant).is_none());
+
+        let mut dry = ctx_for("tenant-a", r#"{"x":1}"#);
+        dry.dry_run = true;
+        assert!(node_cache_key(&node, &dry).is_none());
+
+        // Different tenants produce distinct cache keys even with identical input & outputs.
+        let mut ctx_a = ctx_for("tenant-a", r#"{"x":1}"#);
+        ctx_a
+            .node_outputs
+            .insert("prev".into(), r#"{"val":"alpha"}"#.into());
+        let mut ctx_b = ctx_for("tenant-b", r#"{"x":1}"#);
+        ctx_b
+            .node_outputs
+            .insert("prev".into(), r#"{"val":"alpha"}"#.into());
+        assert_ne!(node_cache_key(&node, &ctx_a), node_cache_key(&node, &ctx_b));
+
+        // Same tenant with different upstream node output produces distinct cache key.
+        let mut ctx_a2 = ctx_for("tenant-a", r#"{"x":1}"#);
+        ctx_a2
+            .node_outputs
+            .insert("prev".into(), r#"{"val":"gamma"}"#.into());
+        assert_ne!(
+            node_cache_key(&node, &ctx_a),
+            node_cache_key(&node, &ctx_a2)
+        );
+
+        // End-to-end execution: tenant-b and updated upstream output never receive tenant-a's cached output.
+        let executor = DispatchingNodeExecutor::new(None);
+        let r_a = executor.execute(&node, &ctx_a).await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(r_a.output_json.as_deref().unwrap()).unwrap()
+                ["val"],
+            "alpha"
+        );
+
+        let mut ctx_b_beta = ctx_for("tenant-b", r#"{"x":1}"#);
+        ctx_b_beta
+            .node_outputs
+            .insert("prev".into(), r#"{"val":"beta"}"#.into());
+        let r_b = executor.execute(&node, &ctx_b_beta).await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(r_b.output_json.as_deref().unwrap()).unwrap()
+                ["val"],
+            "beta"
+        );
+
+        let r_a2 = executor.execute(&node, &ctx_a2).await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(r_a2.output_json.as_deref().unwrap())
+                .unwrap()["val"],
+            "gamma"
+        );
     }
 }

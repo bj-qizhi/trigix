@@ -212,7 +212,7 @@ export const TEMPLATES: Template[] = [
       nodes: [
         { id: 'trigger', type: 'trigger', config: { webhook_secret: '' } },
         { id: 'validate', type: 'assert', config: { condition: '{{input.event_type}}', message: 'Missing event_type in payload' } },
-        { id: 'insert', type: 'database', config: { url: '{{credential.pg_url}}', query: "INSERT INTO events (type, payload, received_at) VALUES ('{{input.event_type}}', '{{input}}', NOW()) RETURNING id" } },
+        { id: 'insert', type: 'database', config: { url: '{{credential.pg_url}}', query: 'INSERT INTO events (type, payload, received_at) VALUES ($1, $2, NOW()) RETURNING id', params: ['{{input.event_type}}', '{{input}}'] } },
         { id: 'ack', type: 'transform', config: { template: { ok: true, event_id: '{{insert.rows.0.id}}', event_type: '{{input.event_type}}' } } },
       ],
       edges: [
@@ -626,7 +626,7 @@ export const TEMPLATES: Template[] = [
       nodes: [
         { id: 'trigger', type: 'trigger', config: { webhook_secret: '' } },
         { id: 'summarize', type: 'openai_compat', config: { provider: 'moonshot',  model: 'kimi-latest', api_key: '{{credential.moonshot_key}}', system_prompt: '你是专业文档分析师。输出结构化摘要：核心结论、关键数据、风险点、行动建议，每项不超过3条。', prompt_template: '文档标题：{{input.title}}\n\n文档内容：\n{{input.content}}', max_tokens: 1000, temperature: 0.3 } },
-        { id: 'store', type: 'database', config: { url: '{{credential.pg_url}}', query: "INSERT INTO doc_summaries (doc_id, title, summary, created_at) VALUES ('{{input.doc_id}}', '{{input.title}}', '{{summarize.content}}', NOW())" } },
+        { id: 'store', type: 'database', config: { url: '{{credential.pg_url}}', query: 'INSERT INTO doc_summaries (doc_id, title, summary, created_at) VALUES ($1, $2, $3, NOW())', params: ['{{input.doc_id}}', '{{input.title}}', '{{summarize.content}}'] } },
         { id: 'notify', type: 'slack', config: { webhook_url: '{{credential.slack_webhook}}', text: '文档摘要完成：*{{input.title}}*\n\n{{summarize.content}}', username: 'KimiBot' } },
       ],
       edges: [
@@ -703,7 +703,7 @@ export const TEMPLATES: Template[] = [
       nodes: [
         { id: 'trigger', type: 'trigger', config: { webhook_secret: '{{credential.stripe_webhook_secret}}' } },
         { id: 'check_event', type: 'condition', config: { field: 'type', operator: 'equals', value: 'payment_intent.succeeded', source: '{{input}}' } },
-        { id: 'update_order', type: 'database', config: { url: '{{credential.pg_url}}', query: "UPDATE orders SET status='paid', paid_at=NOW() WHERE stripe_payment_id='{{input.data.object.id}}' RETURNING id, customer_email, amount" } },
+        { id: 'update_order', type: 'database', config: { url: '{{credential.pg_url}}', query: "UPDATE orders SET status='paid', paid_at=NOW() WHERE stripe_payment_id = $1 RETURNING id, customer_email, amount", params: ['{{input.data.object.id}}'] } },
         { id: 'send_receipt', type: 'email', config: { to: '{{update_order.rows.0.customer_email}}', subject: '收款确认 — ¥{{input.data.object.amount_received}}', body: '您好，\n\n我们已收到您的付款 ¥{{input.data.object.amount_received}}（订单 ID: {{update_order.rows.0.id}}）。\n\n如有疑问请联系 support@example.com。', api_key: '{{credential.sendgrid_key}}', from: 'finance@example.com' } },
         { id: 'notify_finance', type: 'slack', config: { webhook_url: '{{credential.slack_webhook}}', text: '收款成功 ¥{{input.data.object.amount_received}}\n订单 ID: {{update_order.rows.0.id}}\nStripe ID: {{input.data.object.id}}', username: 'StripeBot' } },
       ],
@@ -1279,7 +1279,7 @@ export const TEMPLATES: Template[] = [
         { id: 'trigger', type: 'trigger', config: { cron_expression: '0 0 1 * * *' } },
         { id: 'snapshot_today', type: 'database', config: { url: '{{credential.pg_url}}', query: "SELECT 'orders' as table_name, COUNT(*) as cnt FROM orders UNION ALL SELECT 'users', COUNT(*) FROM users UNION ALL SELECT 'products', COUNT(*) FROM products" } },
         { id: 'snapshot_yesterday', type: 'database', config: { url: '{{credential.pg_url}}', query: "SELECT table_name, row_count as cnt FROM db_snapshots WHERE snapshot_date = CURRENT_DATE - 1" } },
-        { id: 'store_snapshot', type: 'database', config: { url: '{{credential.pg_url}}', query: "INSERT INTO db_snapshots (snapshot_date, table_name, row_count) SELECT CURRENT_DATE, table_name, cnt FROM json_populate_recordset(null::record, '{{snapshot_today.rows}}')" } },
+        { id: 'store_snapshot', type: 'database', config: { url: '{{credential.pg_url}}', query: 'INSERT INTO db_snapshots (snapshot_date, table_name, row_count) SELECT CURRENT_DATE, table_name, cnt FROM json_populate_recordset(null::record, $1::json)', params: ['{{snapshot_today.rows}}'] } },
         { id: 'analyze_diff', type: 'claude', config: { model: 'claude-haiku-4-5-20251001', api_key: '{{credential.anthropic_key}}', system_prompt: '分析数据库行数变化，输出 JSON：{"has_anomaly":true/false,"anomalies":[],"summary":""}。变化超10%视为异常。', prompt_template: '今日快照：{{snapshot_today.rows}}\n昨日快照：{{snapshot_yesterday.rows}}', max_tokens: 300, temperature: 0.1 } },
         { id: 'check_anomaly', type: 'condition', config: { field: 'has_anomaly', equals: 'true', source: '{{analyze_diff.content}}' } },
         { id: 'alert_anomaly', type: 'slack', config: { webhook_url: '{{credential.slack_webhook}}', text: '数据库快照异常告警\n\n{{analyze_diff.content.summary}}\n\n异常项：{{analyze_diff.content.anomalies}}', username: 'DBMonitor' } },

@@ -9,6 +9,7 @@
 //! contract and returns the node's `output_json`.
 
 use super::*;
+use crate::egress::{self, EgressPolicy, MAX_EGRESS_RESPONSE_BYTES};
 use crate::runtime::{ExecutionContext, NodeExecutionResult};
 use workflow_core::Node;
 
@@ -29,6 +30,7 @@ pub(super) async fn execute_custom(
     node: &Node,
     context: &ExecutionContext,
     client: &reqwest::Client,
+    egress_policy: &EgressPolicy,
 ) -> NodeExecutionResult {
     let cfg = match node.config.as_ref() {
         Some(c) => c,
@@ -55,6 +57,10 @@ pub(super) async fn execute_custom(
         }
     };
 
+    if let Err(reason) = egress::validate_url(&endpoint, egress_policy).await {
+        return NodeExecutionResult::failed(format!("Custom node {reason}"));
+    }
+
     // The user-facing config passed to the node, with internal keys stripped.
     let mut node_config = cfg.clone();
     if let Some(obj) = node_config.as_object_mut() {
@@ -71,16 +77,19 @@ pub(super) async fn execute_custom(
 
     match client.post(&endpoint).json(&request).send().await {
         Ok(response) => {
-            if response.status().is_success() {
-                match response.json::<CustomNodeResponse>().await {
+            let status = response.status();
+            let body = match egress::read_bounded_text(response, MAX_EGRESS_RESPONSE_BYTES).await {
+                Ok(text) => text,
+                Err(e) => return NodeExecutionResult::failed(format!("Custom node {e}")),
+            };
+            if status.is_success() {
+                match serde_json::from_str::<CustomNodeResponse>(&body) {
                     Ok(payload) => NodeExecutionResult::succeeded(payload.output_json),
                     Err(e) => NodeExecutionResult::failed(format!(
                         "Custom node returned an invalid response: {e}"
                     )),
                 }
             } else {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
                 NodeExecutionResult::failed(format!("Custom node returned {status}: {body}"))
             }
         }
@@ -95,6 +104,7 @@ mod tests {
 
     fn ctx() -> ExecutionContext {
         ExecutionContext {
+            tenant_id: "t1".into(),
             execution_id: "e1".into(),
             workflow_version_id: "v1".into(),
             input_json: "{}".into(),
@@ -111,7 +121,7 @@ mod tests {
             node_type: NodeType::Custom,
             config: Some(serde_json::json!({ "foo": "bar" })),
         };
-        let r = execute_custom(&n, &ctx(), &c).await;
+        let r = execute_custom(&n, &ctx(), &c, &EgressPolicy::default_deny()).await;
         assert!(r.error.as_deref().unwrap_or("").contains("endpoint"));
     }
 
@@ -123,7 +133,7 @@ mod tests {
             node_type: NodeType::Custom,
             config: None,
         };
-        let r = execute_custom(&n, &ctx(), &c).await;
+        let r = execute_custom(&n, &ctx(), &c, &EgressPolicy::default_deny()).await;
         assert!(r.error.as_deref().unwrap_or("").contains("config"));
     }
 }

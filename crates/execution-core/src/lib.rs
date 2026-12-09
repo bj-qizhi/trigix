@@ -96,8 +96,9 @@ pub trait NodeExecutor: Sync {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = NodeExecutionResult> + Send + 'a>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExecutionContext {
+    pub tenant_id: String,
     pub execution_id: String,
     pub workflow_version_id: String,
     pub input_json: String,
@@ -180,7 +181,28 @@ pub async fn run_workflow(
     executor: &impl NodeExecutor,
     dry_run: bool,
 ) -> Result<ExecutionReport, RuntimeError> {
-    run_workflow_with_progress(
+    run_workflow_with_progress_for_tenant(
+        "",
+        execution_id,
+        graph,
+        input_json,
+        executor,
+        &NoopProgress,
+        dry_run,
+    )
+    .await
+}
+
+pub async fn run_workflow_for_tenant(
+    tenant_id: impl Into<String>,
+    execution_id: impl Into<String>,
+    graph: &WorkflowGraph,
+    input_json: impl Into<String>,
+    executor: &impl NodeExecutor,
+    dry_run: bool,
+) -> Result<ExecutionReport, RuntimeError> {
+    run_workflow_with_progress_for_tenant(
+        tenant_id,
         execution_id,
         graph,
         input_json,
@@ -199,9 +221,36 @@ pub async fn run_workflow_with_progress(
     progress: &impl NodeProgressCallback,
     dry_run: bool,
 ) -> Result<ExecutionReport, RuntimeError> {
+    run_workflow_with_progress_for_tenant(
+        "",
+        execution_id,
+        graph,
+        input_json,
+        executor,
+        progress,
+        dry_run,
+    )
+    .await
+}
+
+pub async fn run_workflow_with_progress_for_tenant(
+    tenant_id: impl Into<String>,
+    execution_id: impl Into<String>,
+    graph: &WorkflowGraph,
+    input_json: impl Into<String>,
+    executor: &impl NodeExecutor,
+    progress: &impl NodeProgressCallback,
+    dry_run: bool,
+) -> Result<ExecutionReport, RuntimeError> {
+    let tenant_id = tenant_id.into();
+    let tenant_id = if tenant_id.trim().is_empty() {
+        current_tenant_id().unwrap_or_default()
+    } else {
+        tenant_id
+    };
     let execution_id = execution_id.into();
     let exec_start = Instant::now();
-    info!(execution_id = %execution_id, dry_run, node_count = graph.nodes.len(), "workflow started");
+    info!(tenant_id = %tenant_id, execution_id = %execution_id, dry_run, node_count = graph.nodes.len(), "workflow started");
     let levels = graph
         .topological_levels()
         .map_err(RuntimeError::InvalidGraph)?;
@@ -221,6 +270,7 @@ pub async fn run_workflow_with_progress(
     }
 
     let mut context = ExecutionContext {
+        tenant_id,
         execution_id: execution_id.clone(),
         workflow_version_id: graph.workflow_version_id.clone(),
         input_json: input_json.into(),
