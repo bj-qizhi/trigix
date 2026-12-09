@@ -165,6 +165,7 @@ async fn execution_transitions_are_durable_and_terminal_state_wins() {
             input_schema: vec![],
             output_schema: vec![],
         },
+        runtime_graph: None,
         input_json: "{}".to_string(),
         label: None,
         callback_url: None,

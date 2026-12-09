@@ -118,28 +118,17 @@ async fn run_test_case_handler(
         .workflow_service
         .get_version(&tc.tenant_id, &version_id)
         .await?;
-    let graph = resolve_graph_credentials(
-        version.graph,
-        &state.credential_store,
-        &state.env_store,
-        &tc.tenant_id,
-        DEFAULT_SET,
-    )
-    .await;
-    let graph = inject_sub_workflow_graphs(
-        graph,
-        &state.workflow_service,
-        &state.credential_store,
-        &tc.tenant_id,
-    )
-    .await;
+    let persisted_graph = strip_injected_sub_graphs(version.graph);
+    let runtime_graph =
+        prepare_runtime_graph(&persisted_graph, &state, &tc.tenant_id, DEFAULT_SET).await;
     let record = state
         .execution_service
         .start(StartExecutionRequest {
             tenant_id: tc.tenant_id.clone(),
             workflow_id: tc.workflow_id.clone(),
             workflow_version_id: version_id,
-            graph,
+            graph: persisted_graph,
+            runtime_graph: Some(runtime_graph),
             input_json: tc.input_json.clone(),
             label: Some(format!("test:{}", tc.name)),
             callback_url: None,

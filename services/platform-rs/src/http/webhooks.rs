@@ -127,14 +127,9 @@ async fn trigger_webhook(
             .get_version(&webhook.tenant_id, &webhook.workflow_version_id)
             .await?;
 
-        let graph = resolve_graph_credentials(
-            version.graph,
-            &state.credential_store,
-            &state.env_store,
-            &webhook.tenant_id,
-            DEFAULT_SET,
-        )
-        .await;
+        let persisted_graph = strip_injected_sub_graphs(version.graph);
+        let runtime_graph =
+            prepare_runtime_graph(&persisted_graph, &state, &webhook.tenant_id, DEFAULT_SET).await;
 
         let record = state
             .execution_service
@@ -142,7 +137,8 @@ async fn trigger_webhook(
                 tenant_id: webhook.tenant_id,
                 workflow_id: webhook.workflow_id,
                 workflow_version_id: webhook.workflow_version_id,
-                graph,
+                graph: persisted_graph,
+                runtime_graph: Some(runtime_graph),
                 input_json,
                 label: None,
                 callback_url: None,

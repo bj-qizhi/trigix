@@ -60,6 +60,15 @@ egress model:
   `workflow_version_id`, Node type/ID, resolved config, `input_json`, and
   canonically sorted upstream `node_outputs`. Missing tenant scope fails closed
   by bypassing the shared cache.
+- **Transient Credential and Sub-Workflow resolution**: Persisted execution
+  graphs (`af_executions.graph_json`), API responses (`ExecutionRecord`), SSE
+  updates, and Redis Streams queue entries store only unresolved
+  `{{credential.*}}` / `{{env.*}}` references with caller-supplied `_graph`
+  fields stripped. Credentials, Tenant environment variables (via the live
+  `env_store` and requested `env_set`), and nested `SubWorkflow` / `ForEach`
+  graphs (bounded depth with cycle protection) are resolved transiently in
+  memory immediately before dispatch—including on retries and queue-worker
+  dequeues.
 
 ## Tenant isolation
 

@@ -22,21 +22,9 @@ async fn start_execution(
             status: StatusCode::PAYMENT_REQUIRED,
             message: e,
         })?;
-    request.graph = resolve_graph_credentials(
-        request.graph,
-        &state.credential_store,
-        &state.env_store,
-        &request.tenant_id,
-        DEFAULT_SET,
-    )
-    .await;
-    request.graph = inject_sub_workflow_graphs(
-        request.graph,
-        &state.workflow_service,
-        &state.credential_store,
-        &request.tenant_id,
-    )
-    .await;
+    request.graph = strip_injected_sub_graphs(request.graph);
+    request.runtime_graph =
+        Some(prepare_runtime_graph(&request.graph, &state, &request.tenant_id, DEFAULT_SET).await);
     let running = state
         .execution_service
         .count_all_running()
@@ -126,21 +114,9 @@ async fn start_execution_batch(
     let mut results = Vec::with_capacity(body.requests.len());
     for mut req in body.requests {
         req.tenant_id = effective_tenant_id(&claims, &req.tenant_id);
-        req.graph = resolve_graph_credentials(
-            req.graph,
-            &state.credential_store,
-            &state.env_store,
-            &req.tenant_id,
-            DEFAULT_SET,
-        )
-        .await;
-        req.graph = inject_sub_workflow_graphs(
-            req.graph,
-            &state.workflow_service,
-            &state.credential_store,
-            &req.tenant_id,
-        )
-        .await;
+        req.graph = strip_injected_sub_graphs(req.graph);
+        req.runtime_graph =
+            Some(prepare_runtime_graph(&req.graph, &state, &req.tenant_id, DEFAULT_SET).await);
         let record = state.execution_service.start(req).await?;
         METRIC_EXEC_STARTED.fetch_add(1, Ordering::Relaxed);
         state.audit_store.record(
@@ -627,13 +603,17 @@ async fn retry_execution(
         .execution_service
         .get(&tenant_id, &execution_id)
         .await?;
+    let persisted_graph = strip_injected_sub_graphs(original.graph.clone());
+    let runtime_graph =
+        prepare_runtime_graph(&persisted_graph, &state, &original.tenant_id, DEFAULT_SET).await;
     let record = state
         .execution_service
         .start(StartExecutionRequest {
             tenant_id: original.tenant_id.clone(),
             workflow_id: original.workflow_id.clone(),
             workflow_version_id: original.workflow_version_id.clone(),
-            graph: original.graph.clone(),
+            graph: persisted_graph,
+            runtime_graph: Some(runtime_graph),
             input_json: body
                 .input_json
                 .clone()
@@ -1178,7 +1158,7 @@ mod tests {
         let gate = Arc::new(ApprovalGate::default());
         let service = ExecutionService::new(
             store.clone(),
-            PlatformExecutorClient::inline_with_gate(store, Arc::clone(&gate)),
+            PlatformExecutorClient::inline_with_gate(store.clone(), Arc::clone(&gate)),
         );
         let workflow_service =
             WorkflowService::new(PlatformWorkflowVersionStore::memory_with_dev_seed());
@@ -1187,26 +1167,33 @@ mod tests {
             workflow_service,
             PlatformWebhookStore::default(),
             gate,
-            cred_store,
+            cred_store.clone(),
         );
 
-        // Start execution with a graph whose node config has a credential reference.
+        // Start execution with a Hash node referencing a credential. Hashing proves
+        // the executor receives the resolved plaintext at runtime without echoing
+        // plaintext into node output or persisted/returned graphs.
         let request_body = json!({
             "tenant_id": "tenant-1",
             "workflow_id": "workflow-1",
             "workflow_version_id": "version-cred",
             "graph": {
                 "workflow_version_id": "version-cred",
-                "nodes": [{
-                    "id": "trigger", "type": "trigger",
-                    "config": {"auth": "{{credential.my-token}}"}
-                }],
-                "edges": []
+                "nodes": [
+                    { "id": "trigger", "type": "trigger" },
+                    {
+                        "id": "digest",
+                        "type": "hash",
+                        "config": { "operation": "sha256", "input": "{{credential.my-token}}" }
+                    }
+                ],
+                "edges": [{ "source": "trigger", "target": "digest" }]
             },
             "input_json": "{}"
         });
 
         let response = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1219,11 +1206,505 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(
+            !body_str.contains("Bearer secret-abc"),
+            "POST /v1/executions response must not expose credential plaintext"
+        );
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        // The graph stored in the execution record should have the resolved value.
         assert_eq!(
-            payload["graph"]["nodes"][0]["config"]["auth"],
-            "Bearer secret-abc"
+            payload["graph"]["nodes"][1]["config"]["input"],
+            "{{credential.my-token}}"
+        );
+        let exec_id = payload["id"].as_str().unwrap().to_string();
+
+        // Wait for inline execution to complete and verify both runtime resolution
+        // (matching SHA-256 digest) and continued absence of plaintext in GET/store.
+        let expected_digest = {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(b"Bearer secret-abc"))
+        };
+        let mut completed_payload = serde_json::Value::Null;
+        for _ in 0..40 {
+            let get_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/executions/{exec_id}?tenant_id=tenant-1"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let get_bytes = to_bytes(get_resp.into_body(), usize::MAX).await.unwrap();
+            let get_str = String::from_utf8_lossy(&get_bytes);
+            assert!(
+                !get_str.contains("Bearer secret-abc"),
+                "GET /v1/executions/:id must not expose credential plaintext"
+            );
+            completed_payload = serde_json::from_slice(&get_bytes).unwrap();
+            if completed_payload["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(completed_payload["status"], "succeeded");
+        assert_eq!(
+            completed_payload["graph"]["nodes"][1]["config"]["input"],
+            "{{credential.my-token}}"
+        );
+        let digest_out: serde_json::Value = serde_json::from_str(
+            completed_payload["output_json"]
+                .as_str()
+                .expect("output_json"),
+        )
+        .unwrap();
+        assert_eq!(digest_out["hash"], expected_digest);
+
+        // Rotate the credential and retry the execution: retry must re-resolve the
+        // rotated credential rather than replaying stale plaintext, and still never
+        // expose plaintext in the persisted or returned graph.
+        let creds = cred_store.list("tenant-1").await.unwrap();
+        cred_store
+            .update(
+                "tenant-1",
+                &creds[0].id,
+                Some("Bearer rotated-xyz"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let retry_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/executions/{exec_id}/retry"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"tenant_id": "tenant-1"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry_resp.status(), StatusCode::CREATED);
+        let retry_bytes = to_bytes(retry_resp.into_body(), usize::MAX).await.unwrap();
+        let retry_str = String::from_utf8_lossy(&retry_bytes);
+        assert!(!retry_str.contains("Bearer rotated-xyz"));
+        assert!(!retry_str.contains("Bearer secret-abc"));
+        let retry_payload: serde_json::Value = serde_json::from_slice(&retry_bytes).unwrap();
+        let retry_id = retry_payload["id"].as_str().unwrap().to_string();
+
+        let rotated_digest = {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(b"Bearer rotated-xyz"))
+        };
+        let mut retry_done = serde_json::Value::Null;
+        for _ in 0..40 {
+            let get_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/executions/{retry_id}?tenant_id=tenant-1"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = to_bytes(get_resp.into_body(), usize::MAX).await.unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("Bearer rotated-xyz"));
+            retry_done = serde_json::from_slice(&bytes).unwrap();
+            if retry_done["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(retry_done["status"], "succeeded");
+        let retry_out: serde_json::Value =
+            serde_json::from_str(retry_done["output_json"].as_str().unwrap()).unwrap();
+        assert_eq!(retry_out["hash"], rotated_digest);
+    }
+
+    #[tokio::test]
+    async fn sub_workflow_uses_real_env_store_guards_cycles_and_never_persists_injected_graph() {
+        let _drain_guard = START_EXEC_TEST_LOCK.lock().await;
+        let state = default_app_state();
+        let tenant = "tenant-sub-env";
+
+        // Populate real tenant env vars in a custom env_set + a credential.
+        state
+            .env_store
+            .set_in(tenant, "staging", "REGION", "cn-bj-1")
+            .await
+            .unwrap();
+        state
+            .credential_store
+            .create(tenant, "sub-secret", "super-secret-sub")
+            .await
+            .unwrap();
+
+        // Create grandchild workflow reading both {{env.REGION}} and {{credential.sub-secret}}
+        let gc = state
+            .workflow_service
+            .create_workflow(crate::workflow::CreateWorkflowRequest {
+                tenant_id: tenant.to_string(),
+                name: "grandchild".to_string(),
+                description: None,
+                workspace_id: "ws-1".to_string(),
+                project_id: "proj-1".to_string(),
+                created_by: None,
+                folder: None,
+            })
+            .await
+            .unwrap();
+        let gc_ver = state
+            .workflow_service
+            .create_version(
+                &gc.id,
+                crate::workflow::CreateWorkflowVersionRequest {
+                    tenant_id: tenant.to_string(),
+                    graph: workflow_core::WorkflowGraph {
+                        workflow_version_id: "gc-v1".to_string(),
+                        nodes: vec![
+                            workflow_core::Node {
+                                id: "t".to_string(),
+                                node_type: workflow_core::NodeType::Trigger,
+                                config: None,
+                            },
+                            workflow_core::Node {
+                                id: "out".to_string(),
+                                node_type: workflow_core::NodeType::Hash,
+                                config: Some(json!({
+                                    "operation": "hmac_sha256",
+                                    "input": "{{env.REGION}}",
+                                    "key": "{{credential.sub-secret}}"
+                                })),
+                            },
+                        ],
+                        edges: vec![workflow_core::Edge {
+                            source: "t".to_string(),
+                            target: "out".to_string(),
+                            condition_label: None,
+                        }],
+                        input_schema: vec![],
+                        output_schema: vec![],
+                    },
+                    status: None,
+                    message: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .workflow_service
+            .publish_version(tenant, &gc_ver.id)
+            .await
+            .unwrap();
+
+        // Create child workflow calling grandchild via SubWorkflow.
+        let child = state
+            .workflow_service
+            .create_workflow(crate::workflow::CreateWorkflowRequest {
+                tenant_id: tenant.to_string(),
+                name: "child".to_string(),
+                description: None,
+                workspace_id: "ws-1".to_string(),
+                project_id: "proj-1".to_string(),
+                created_by: None,
+                folder: None,
+            })
+            .await
+            .unwrap();
+        let child_ver = state
+            .workflow_service
+            .create_version(
+                &child.id,
+                crate::workflow::CreateWorkflowVersionRequest {
+                    tenant_id: tenant.to_string(),
+                    graph: workflow_core::WorkflowGraph {
+                        workflow_version_id: "child-v1".to_string(),
+                        nodes: vec![
+                            workflow_core::Node {
+                                id: "t".to_string(),
+                                node_type: workflow_core::NodeType::Trigger,
+                                config: None,
+                            },
+                            workflow_core::Node {
+                                id: "call_gc".to_string(),
+                                node_type: workflow_core::NodeType::SubWorkflow,
+                                config: Some(json!({ "workflow_id": gc.id })),
+                            },
+                        ],
+                        edges: vec![workflow_core::Edge {
+                            source: "t".to_string(),
+                            target: "call_gc".to_string(),
+                            condition_label: None,
+                        }],
+                        input_schema: vec![],
+                        output_schema: vec![],
+                    },
+                    status: None,
+                    message: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .workflow_service
+            .publish_version(tenant, &child_ver.id)
+            .await
+            .unwrap();
+
+        // Create parent workflow calling child.
+        let parent = state
+            .workflow_service
+            .create_workflow(crate::workflow::CreateWorkflowRequest {
+                tenant_id: tenant.to_string(),
+                name: "parent".to_string(),
+                description: None,
+                workspace_id: "ws-1".to_string(),
+                project_id: "proj-1".to_string(),
+                created_by: None,
+                folder: None,
+            })
+            .await
+            .unwrap();
+        let parent_ver = state
+            .workflow_service
+            .create_version(
+                &parent.id,
+                crate::workflow::CreateWorkflowVersionRequest {
+                    tenant_id: tenant.to_string(),
+                    graph: workflow_core::WorkflowGraph {
+                        workflow_version_id: "parent-v1".to_string(),
+                        nodes: vec![
+                            workflow_core::Node {
+                                id: "t".to_string(),
+                                node_type: workflow_core::NodeType::Trigger,
+                                config: None,
+                            },
+                            workflow_core::Node {
+                                id: "call_child".to_string(),
+                                node_type: workflow_core::NodeType::SubWorkflow,
+                                config: Some(json!({ "workflow_id": child.id })),
+                            },
+                        ],
+                        edges: vec![workflow_core::Edge {
+                            source: "t".to_string(),
+                            target: "call_child".to_string(),
+                            condition_label: None,
+                        }],
+                        input_schema: vec![],
+                        output_schema: vec![],
+                    },
+                    status: None,
+                    message: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .workflow_service
+            .publish_version(tenant, &parent_ver.id)
+            .await
+            .unwrap();
+
+        // Execute parent via HTTP with custom `env_set: "staging"`.
+        let app = build_router(state.clone());
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/workflows/{}/executions", parent.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tenant_id": tenant,
+                            "input_json": "{}",
+                            "env_set": "staging"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&bytes);
+        assert!(
+            !resp_str.contains("super-secret-sub"),
+            "nested sub-workflow credential plaintext must never leak in response"
+        );
+        assert!(
+            !resp_str.contains("\"_graph\""),
+            "injected _graph must not be persisted or returned in ExecutionRecord"
+        );
+        let started: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let exec_id = started["id"].as_str().unwrap().to_string();
+
+        let expected = {
+            use hmac::Mac as _;
+            let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(b"super-secret-sub").unwrap();
+            mac.update(b"cn-bj-1");
+            hex::encode(mac.finalize().into_bytes())
+        };
+        let mut done = serde_json::Value::Null;
+        for _ in 0..40 {
+            let get_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/executions/{exec_id}?tenant_id={tenant}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let get_bytes = to_bytes(get_resp.into_body(), usize::MAX).await.unwrap();
+            let get_str = String::from_utf8_lossy(&get_bytes);
+            assert!(!get_str.contains("super-secret-sub"));
+            assert!(!get_str.contains("\"_graph\""));
+            done = serde_json::from_slice(&get_bytes).unwrap();
+            if done["status"] == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(done["status"], "succeeded", "execution failed: {done}");
+        let out: serde_json::Value =
+            serde_json::from_str(done["output_json"].as_str().unwrap()).unwrap();
+        assert_eq!(out["output"]["output"]["hash"], expected);
+
+        // Verify cyclic sub-workflow expansion terminates safely (no infinite loop).
+        let cyc = state
+            .workflow_service
+            .create_workflow(crate::workflow::CreateWorkflowRequest {
+                tenant_id: tenant.to_string(),
+                name: "self-cycle".to_string(),
+                description: None,
+                workspace_id: "ws-1".to_string(),
+                project_id: "proj-1".to_string(),
+                created_by: None,
+                folder: None,
+            })
+            .await
+            .unwrap();
+        let cyc_ver = state
+            .workflow_service
+            .create_version(
+                &cyc.id,
+                crate::workflow::CreateWorkflowVersionRequest {
+                    tenant_id: tenant.to_string(),
+                    graph: workflow_core::WorkflowGraph {
+                        workflow_version_id: "cyc-v1".to_string(),
+                        nodes: vec![workflow_core::Node {
+                            id: "self".to_string(),
+                            node_type: workflow_core::NodeType::SubWorkflow,
+                            config: Some(json!({ "workflow_id": cyc.id })),
+                        }],
+                        edges: vec![],
+                        input_schema: vec![],
+                        output_schema: vec![],
+                    },
+                    status: None,
+                    message: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .workflow_service
+            .publish_version(tenant, &cyc_ver.id)
+            .await
+            .unwrap();
+        let expanded = prepare_runtime_graph(&cyc_ver.graph, &state, tenant, "staging").await;
+        // First hop expands once, second hop is skipped by cycle guard.
+        let inner = &expanded.nodes[0].config.as_ref().unwrap()["_graph"]["nodes"][0]["config"];
+        assert!(inner.get("_graph").is_none());
+    }
+
+    #[tokio::test]
+    async fn external_queue_executor_never_receives_resolved_credential_plaintext() {
+        #[derive(Clone, Default)]
+        struct RecordingQueueExecutor {
+            seen: Arc<std::sync::Mutex<Vec<crate::execution::ExecutionRecord>>>,
+        }
+        impl crate::execution::ExecutorClient for RecordingQueueExecutor {
+            async fn start(
+                &self,
+                record: &crate::execution::ExecutionRecord,
+            ) -> Result<(), crate::execution::ExecutionError> {
+                self.seen.lock().unwrap().push(record.clone());
+                Ok(())
+            }
+            fn persists_job_externally(&self) -> bool {
+                true
+            }
+        }
+
+        let exec = RecordingQueueExecutor::default();
+        let service = ExecutionService::new(
+            crate::execution::MemoryExecutionStore::default(),
+            exec.clone(),
+        );
+        let unresolved = workflow_core::WorkflowGraph {
+            workflow_version_id: "v-q".to_string(),
+            nodes: vec![workflow_core::Node {
+                id: "t".to_string(),
+                node_type: workflow_core::NodeType::Trigger,
+                config: Some(json!({"api_key": "{{credential.secret}}"})),
+            }],
+            edges: vec![],
+            input_schema: vec![],
+            output_schema: vec![],
+        };
+        let resolved = workflow_core::WorkflowGraph {
+            workflow_version_id: "v-q".to_string(),
+            nodes: vec![workflow_core::Node {
+                id: "t".to_string(),
+                node_type: workflow_core::NodeType::Trigger,
+                config: Some(json!({"api_key": "plaintext-secret"})),
+            }],
+            edges: vec![],
+            input_schema: vec![],
+            output_schema: vec![],
+        };
+        let rec = service
+            .start(StartExecutionRequest {
+                tenant_id: "tenant-q".to_string(),
+                workflow_id: "wf-q".to_string(),
+                workflow_version_id: "v-q".to_string(),
+                graph: unresolved,
+                runtime_graph: Some(resolved),
+                input_json: "{}".to_string(),
+                label: None,
+                callback_url: None,
+                trigger_type: None,
+                dry_run: false,
+                retried_from: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            rec.graph.nodes[0].config.as_ref().unwrap()["api_key"],
+            "{{credential.secret}}"
+        );
+        for _ in 0..20 {
+            if !exec.seen.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let queued = exec.seen.lock().unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            queued[0].graph.nodes[0].config.as_ref().unwrap()["api_key"],
+            "{{credential.secret}}"
         );
     }
 
