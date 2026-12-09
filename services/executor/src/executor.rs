@@ -617,7 +617,11 @@ async fn dispatch_builtin(
         && !is_non_http_or_operator_external_node(&node.node_type)
         && !matches!(
             node.node_type,
-            NodeType::Http | NodeType::Graphql | NodeType::Webhook | NodeType::Custom | NodeType::Rss
+            NodeType::Http
+                | NodeType::Graphql
+                | NodeType::Webhook
+                | NodeType::Custom
+                | NodeType::Rss
         )
     {
         if let Some(raw_cfg) = node.config.as_ref() {
@@ -639,9 +643,7 @@ async fn dispatch_builtin(
     match node.node_type {
         NodeType::Trigger => execute_trigger(context),
         NodeType::Http => execute_http(node, context, http_client, egress_policy).await,
-        NodeType::Agent => {
-            execute_agent(node, context, internal_client, ai_runtime_base_url).await
-        }
+        NodeType::Agent => execute_agent(node, context, internal_client, ai_runtime_base_url).await,
         NodeType::Rag => execute_rag(node, context, internal_client, ai_runtime_base_url).await,
         NodeType::RagIngest => {
             execute_rag_ingest(node, context, internal_client, ai_runtime_base_url).await
@@ -704,9 +706,7 @@ async fn dispatch_builtin(
         NodeType::Rename => execute_rename(node, context),
         NodeType::Format => execute_format(node, context),
         NodeType::Github => execute_github(node, context, http_client).await,
-        NodeType::Webhook => {
-            execute_webhook_send(node, context, http_client, egress_policy).await
-        }
+        NodeType::Webhook => execute_webhook_send(node, context, http_client, egress_policy).await,
         NodeType::Jira => execute_jira(node, context, http_client).await,
         NodeType::Notion => execute_notion(node, context, http_client).await,
         NodeType::Linear => execute_linear(node, context, http_client).await,
@@ -1013,10 +1013,9 @@ async fn execute_http(
                 }
             };
             let token_status = token_resp.status();
-            let token_body =
-                egress::read_bounded_text(token_resp, MAX_EGRESS_RESPONSE_BYTES)
-                    .await
-                    .unwrap_or_default();
+            let token_body = egress::read_bounded_text(token_resp, MAX_EGRESS_RESPONSE_BYTES)
+                .await
+                .unwrap_or_default();
             if !token_status.is_success() {
                 return NodeExecutionResult::failed(format!(
                     "OAuth2 token endpoint {token_status}: {token_body}"

@@ -271,7 +271,9 @@ pub async fn validate_url(raw_url: &str, policy: &EgressPolicy) -> Result<Url, S
         .await
         .map_err(|e| e.to_string())?;
     if addrs.is_empty() {
-        return Err(format!("outbound HTTP blocked: no address resolved for '{host}'"));
+        return Err(format!(
+            "outbound HTTP blocked: no address resolved for '{host}'"
+        ));
     }
     Ok(parsed)
 }
@@ -471,7 +473,12 @@ mod tests {
             assert!(is_non_public_ip(ip), "expected {raw} to be non-public");
         }
 
-        let public = ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"];
+        let public = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        ];
         for raw in public {
             let ip: IpAddr = raw.parse().unwrap();
             assert!(!is_non_public_ip(ip), "expected {raw} to be public");

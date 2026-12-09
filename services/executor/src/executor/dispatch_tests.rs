@@ -1773,8 +1773,7 @@ mod tests {
             node_type: NodeType::ForEach,
             config: Some(serde_json::json!({ "items": "{{input.items}}" })),
         };
-        let result =
-            execute_for_each(&node, &ctx, None, &EgressPolicy::default_deny(), None).await;
+        let result = execute_for_each(&node, &ctx, None, &EgressPolicy::default_deny(), None).await;
         assert!(result.error.as_deref().unwrap_or("").contains("_graph"));
     }
 
@@ -1786,8 +1785,7 @@ mod tests {
             node_type: NodeType::ForEach,
             config: Some(serde_json::json!({ "items": "{{input.items}}" })),
         };
-        let result =
-            execute_for_each(&node, &ctx, None, &EgressPolicy::default_deny(), None).await;
+        let result = execute_for_each(&node, &ctx, None, &EgressPolicy::default_deny(), None).await;
         assert_eq!(result.status, execution_core::NodeStatus::Succeeded);
         let out: serde_json::Value =
             serde_json::from_str(result.output_json.as_deref().unwrap()).unwrap();
@@ -1803,8 +1801,7 @@ mod tests {
             node_type: NodeType::ForEach,
             config: Some(serde_json::json!({ "items": "{{input.items}}" })),
         };
-        let result =
-            execute_for_each(&node, &ctx, None, &EgressPolicy::default_deny(), None).await;
+        let result = execute_for_each(&node, &ctx, None, &EgressPolicy::default_deny(), None).await;
         assert_eq!(result.status, execution_core::NodeStatus::Failed);
     }
 
@@ -2854,9 +2851,7 @@ mod p0_2_security_tests {
             )
             .route(
                 "/custom",
-                post(|| async {
-                    Json(serde_json::json!({"output_json": r#"{"custom":"ok"}"#}))
-                }),
+                post(|| async { Json(serde_json::json!({"output_json": r#"{"custom":"ok"}"#})) }),
             )
             .route(
                 "/v1/nodes/agent",
@@ -2875,7 +2870,8 @@ mod p0_2_security_tests {
 
     #[tokio::test]
     async fn egress_default_deny_blocks_http_graphql_webhook_custom_rss() {
-        let executor = DispatchingNodeExecutor::with_egress_policy(None, EgressPolicy::default_deny());
+        let executor =
+            DispatchingNodeExecutor::with_egress_policy(None, EgressPolicy::default_deny());
         let ctx = ctx_for("tenant-a", "{}");
 
         let cases = [
@@ -2887,7 +2883,9 @@ mod p0_2_security_tests {
             Node {
                 id: "g".into(),
                 node_type: NodeType::Graphql,
-                config: Some(serde_json::json!({"url": "https://example.com/gql", "query": "{ a }"})),
+                config: Some(
+                    serde_json::json!({"url": "https://example.com/gql", "query": "{ a }"}),
+                ),
             },
             Node {
                 id: "w".into(),
@@ -2938,7 +2936,9 @@ mod p0_2_security_tests {
             Node {
                 id: "h2".into(),
                 node_type: NodeType::Http,
-                config: Some(serde_json::json!({"url": "http://[::ffff:127.0.0.1]:8080/", "method": "GET"})),
+                config: Some(
+                    serde_json::json!({"url": "http://[::ffff:127.0.0.1]:8080/", "method": "GET"}),
+                ),
             },
             Node {
                 id: "h3".into(),
@@ -2953,7 +2953,9 @@ mod p0_2_security_tests {
             Node {
                 id: "g1".into(),
                 node_type: NodeType::Graphql,
-                config: Some(serde_json::json!({"url": "http://127.0.0.1:8080/graphql", "query": "{ a }"})),
+                config: Some(
+                    serde_json::json!({"url": "http://127.0.0.1:8080/graphql", "query": "{ a }"}),
+                ),
             },
             Node {
                 id: "w1".into(),
@@ -2994,7 +2996,8 @@ mod p0_2_security_tests {
     }
 
     #[tokio::test]
-    async fn egress_allowlist_allows_local_server_blocks_redirects_and_agent_uses_internal_client() {
+    async fn egress_allowlist_allows_local_server_blocks_redirects_and_agent_uses_internal_client()
+    {
         let addr = spawn_test_server().await;
         let base = format!("http://{addr}");
         let ctx = ctx_for("tenant-a", r#"{"hello":"world"}"#);
@@ -3011,7 +3014,12 @@ mod p0_2_security_tests {
             config: Some(serde_json::json!({"url": format!("{base}/ok"), "method": "GET"})),
         };
         let r = allow_exec.execute(&http_ok, &ctx).await;
-        assert_eq!(r.status, execution_core::NodeStatus::Succeeded, "{:?}", r.error);
+        assert_eq!(
+            r.status,
+            execution_core::NodeStatus::Succeeded,
+            "{:?}",
+            r.error
+        );
 
         // Redirects are NEVER followed (prevents 302 -> 169.254.169.254 SSRF bypass)
         let http_redir = Node {
@@ -3032,7 +3040,9 @@ mod p0_2_security_tests {
         let gql_ok = Node {
             id: "gql_ok".into(),
             node_type: NodeType::Graphql,
-            config: Some(serde_json::json!({"url": format!("{base}/graphql"), "query": "{ hello }"})),
+            config: Some(
+                serde_json::json!({"url": format!("{base}/graphql"), "query": "{ hello }"}),
+            ),
         };
         assert_eq!(
             allow_exec.execute(&gql_ok, &ctx).await.status,
@@ -3078,7 +3088,8 @@ mod p0_2_security_tests {
 
     #[tokio::test]
     async fn database_and_mysql_enforce_parameterized_queries() {
-        let executor = DispatchingNodeExecutor::with_egress_policy(None, EgressPolicy::default_deny());
+        let executor =
+            DispatchingNodeExecutor::with_egress_policy(None, EgressPolicy::default_deny());
         let ctx = ctx_for("tenant-a", r#"{"status":"active","limit":10}"#);
 
         // Reject raw {{...}} interpolation in Postgres query
@@ -3164,7 +3175,12 @@ mod p0_2_security_tests {
             })),
         };
         let res = executor.execute(&node, &ctx).await;
-        assert_eq!(res.status, execution_core::NodeStatus::Succeeded, "{:?}", res.error);
+        assert_eq!(
+            res.status,
+            execution_core::NodeStatus::Succeeded,
+            "{:?}",
+            res.error
+        );
         let out: serde_json::Value =
             serde_json::from_str(res.output_json.as_deref().unwrap()).unwrap();
         assert_eq!(out["literal"], "{{input.name}}");
@@ -3192,17 +3208,20 @@ mod p0_2_security_tests {
 
         // Different tenants produce distinct cache keys even with identical input & outputs.
         let mut ctx_a = ctx_for("tenant-a", r#"{"x":1}"#);
-        ctx_a.node_outputs.insert("prev".into(), r#"{"val":"alpha"}"#.into());
+        ctx_a
+            .node_outputs
+            .insert("prev".into(), r#"{"val":"alpha"}"#.into());
         let mut ctx_b = ctx_for("tenant-b", r#"{"x":1}"#);
-        ctx_b.node_outputs.insert("prev".into(), r#"{"val":"alpha"}"#.into());
-        assert_ne!(
-            node_cache_key(&node, &ctx_a),
-            node_cache_key(&node, &ctx_b)
-        );
+        ctx_b
+            .node_outputs
+            .insert("prev".into(), r#"{"val":"alpha"}"#.into());
+        assert_ne!(node_cache_key(&node, &ctx_a), node_cache_key(&node, &ctx_b));
 
         // Same tenant with different upstream node output produces distinct cache key.
         let mut ctx_a2 = ctx_for("tenant-a", r#"{"x":1}"#);
-        ctx_a2.node_outputs.insert("prev".into(), r#"{"val":"gamma"}"#.into());
+        ctx_a2
+            .node_outputs
+            .insert("prev".into(), r#"{"val":"gamma"}"#.into());
         assert_ne!(
             node_cache_key(&node, &ctx_a),
             node_cache_key(&node, &ctx_a2)
@@ -3212,21 +3231,26 @@ mod p0_2_security_tests {
         let executor = DispatchingNodeExecutor::new(None);
         let r_a = executor.execute(&node, &ctx_a).await;
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(r_a.output_json.as_deref().unwrap()).unwrap()["val"],
+            serde_json::from_str::<serde_json::Value>(r_a.output_json.as_deref().unwrap()).unwrap()
+                ["val"],
             "alpha"
         );
 
         let mut ctx_b_beta = ctx_for("tenant-b", r#"{"x":1}"#);
-        ctx_b_beta.node_outputs.insert("prev".into(), r#"{"val":"beta"}"#.into());
+        ctx_b_beta
+            .node_outputs
+            .insert("prev".into(), r#"{"val":"beta"}"#.into());
         let r_b = executor.execute(&node, &ctx_b_beta).await;
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(r_b.output_json.as_deref().unwrap()).unwrap()["val"],
+            serde_json::from_str::<serde_json::Value>(r_b.output_json.as_deref().unwrap()).unwrap()
+                ["val"],
             "beta"
         );
 
         let r_a2 = executor.execute(&node, &ctx_a2).await;
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(r_a2.output_json.as_deref().unwrap()).unwrap()["val"],
+            serde_json::from_str::<serde_json::Value>(r_a2.output_json.as_deref().unwrap())
+                .unwrap()["val"],
             "gamma"
         );
     }
