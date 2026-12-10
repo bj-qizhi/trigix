@@ -14,14 +14,18 @@ from pydantic import BaseModel
 
 from .agent.context import ContextPolicy
 from .agent.loop import run_agent_loop
-from .agent.tools import build_tools
+from .agent.tools import ToolPolicy, build_tools
+from .mcp.client import discover_mcp_tools
 from .memory.router import get_memory_store, router as memory_router
 from .model_gateway import build_llm
 from .rag.router import router as rag_router
+from .skills.registry import format_skill_catalog, skill_load_tool
+from .skills.router import get_skill_registry, router as skills_router
 
 app = FastAPI(title="Trigix AI Runtime")
 app.include_router(rag_router)
 app.include_router(memory_router)
+app.include_router(skills_router)
 
 # Active execution tasks keyed by (tenant_id, execution_id) so an explicit
 # DELETE /v1/executions/{execution_id} cancels in-flight buffered or streaming
@@ -100,6 +104,25 @@ def _build_context_policy(config: dict[str, Any]) -> ContextPolicy:
         keep_recent_turns=int(config.get("keep_recent_turns", 2)),
         max_total_tokens=max_total,
         max_repeat_tool_calls=int(config.get("max_repeat_tool_calls", 3)),
+    )
+
+
+def _build_tool_policy(config: dict[str, Any]) -> ToolPolicy | None:
+    allowed_perms = config.get("allowed_permissions")
+    denied_tools = config.get("denied_tools")
+    auto_approve = bool(config.get("auto_approve_tools", False))
+    if allowed_perms is None and not denied_tools and not auto_approve:
+        # Still construct default ToolPolicy so tools with requires_approval=True
+        # fail closed unless auto_approve_tools=True is explicitly configured.
+        return ToolPolicy(allowed_permissions=None, denied_tools=set(), auto_approve=False)
+    return ToolPolicy(
+        allowed_permissions=(
+            {str(p) for p in allowed_perms} if isinstance(allowed_perms, list) else None
+        ),
+        denied_tools=(
+            {str(t) for t in denied_tools} if isinstance(denied_tools, list) else set()
+        ),
+        auto_approve=auto_approve,
     )
 
 
@@ -217,15 +240,73 @@ async def _prepare_agent(request: AgentNodeRequest):
         memory_store=memory_store,
         memory_namespace=memory_namespace,
     )
+
+    # MCP Client discovery: adapt remote MCP tools under the same SSRF/egress rules.
+    mcp_servers = config.get("mcp_servers")
+    if isinstance(mcp_servers, list) and mcp_servers:
+        mcp_allow_hosts = config.get("mcp_allow_hosts")
+        if not isinstance(mcp_allow_hosts, list):
+            env_mcp_allow = os.environ.get("AGENT_MCP_ALLOW_HOSTS", "").strip()
+            mcp_allow_hosts = (
+                [h.strip() for h in env_mcp_allow.split(",") if h.strip()]
+                or http_allow_hosts
+            )
+        mcp_tools = await discover_mcp_tools(
+            mcp_servers,
+            allow_hosts=mcp_allow_hosts,
+            allow_public=http_allow_public,
+        )
+        tools.extend(mcp_tools)
+
+    # Runtime Skill / Capability progressive disclosure:
+    # Level 1 injects a compact <available_skills> index; Level 2 exposes
+    # `skill_load(name, version?)` for on-demand full instruction loading.
+    active_skills_cfg = config.get("active_skills") if isinstance(config.get("active_skills"), list) else []
+    skills_enabled = bool(config.get("enable_skills")) or "skills" in tool_names or bool(active_skills_cfg)
+    if skills_enabled and effective_tenant:
+        skill_reg = await get_skill_registry()
+        tenant_skills = await skill_reg.list_skills(effective_tenant)
+        catalog = format_skill_catalog(tenant_skills)
+        if catalog:
+            system_prompt += f"\n\n{catalog}"
+        tools.append(skill_load_tool(skill_reg, effective_tenant))
+
+        # Pre-load any explicitly pinned skills (`name` or `name@version`).
+        for ref in active_skills_cfg:
+            raw_ref = str(ref or "").strip()
+            if not raw_ref:
+                continue
+            skill_name, _, pinned_ver = raw_ref.partition("@")
+            loaded = await skill_reg.get_skill(
+                effective_tenant, skill_name.strip(), version=pinned_ver.strip() or None
+            )
+            if loaded is not None:
+                system_prompt += (
+                    f"\n\n<active_skill name=\"{loaded.name}\" version=\"{loaded.version}\">\n"
+                    f"{loaded.instructions}\n"
+                    "</active_skill>"
+                )
+
     max_iterations = int(config.get("max_iterations", 6))
     llm = _build_llm(config, model, max_tokens)
     policy = _build_context_policy(config)
+    tool_policy = _build_tool_policy(config)
     session_meta = (
         (memory_store, effective_tenant, session_id, int(config.get("session_max_messages", 20)))
         if (memory_store is not None and effective_tenant and session_id)
         else None
     )
-    return llm, system_prompt, user_message, tools, max_iterations, policy, initial_history, session_meta
+    return (
+        llm,
+        system_prompt,
+        user_message,
+        tools,
+        max_iterations,
+        policy,
+        initial_history,
+        session_meta,
+        tool_policy,
+    )
 
 
 def _assemble_output(result) -> str:
@@ -267,7 +348,9 @@ def _unpack_prepared(prepared: tuple):
     # return the historical 5-tuple `(llm, system, user, tools, max_iterations)`.
     if len(prepared) == 5:
         llm, system_prompt, user_message, tools, max_iterations = prepared
-        return llm, system_prompt, user_message, tools, max_iterations, None, None, None
+        return llm, system_prompt, user_message, tools, max_iterations, None, None, None, None
+    if len(prepared) == 8:
+        return (*prepared, None)
     return prepared
 
 
@@ -282,6 +365,7 @@ async def run_agent_node(request: AgentNodeRequest) -> AgentNodeResponse:
         policy,
         initial_history,
         session_meta,
+        tool_policy,
     ) = _unpack_prepared(await _prepare_agent(request))
     task = asyncio.create_task(
         run_agent_loop(
@@ -292,6 +376,7 @@ async def run_agent_node(request: AgentNodeRequest) -> AgentNodeResponse:
             max_iterations,
             context_policy=policy,
             initial_history=initial_history,
+            tool_policy=tool_policy,
         )
     )
     reg_key = _register_execution_task(request.tenant_id, request.execution_id, task)
@@ -323,6 +408,7 @@ async def run_agent_node_stream(request: AgentNodeRequest) -> StreamingResponse:
         policy,
         initial_history,
         session_meta,
+        tool_policy,
     ) = _unpack_prepared(await _prepare_agent(request))
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
@@ -342,6 +428,7 @@ async def run_agent_node_stream(request: AgentNodeRequest) -> StreamingResponse:
                 on_text_delta=on_delta,
                 context_policy=policy,
                 initial_history=initial_history,
+                tool_policy=tool_policy,
             )
             await _persist_session_turn(session_meta, user_message, result.output)
             payload = {"done": True, "output_json": _assemble_output(result)}

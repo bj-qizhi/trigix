@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 from .context import ContextPolicy, LoopGuard, bound_tool_output, compact_messages
-from .tools import Tool
+from .tools import Tool, ToolPolicy
 
 # Transient LLM API failures worth retrying. Both the Anthropic and OpenAI SDKs
 # expose the HTTP code on `.status_code`; connection/timeout errors carry none.
@@ -100,6 +100,7 @@ async def run_agent_loop(
     *,
     context_policy: ContextPolicy | None = None,
     initial_history: list[dict[str, Any]] | None = None,
+    tool_policy: ToolPolicy | None = None,
 ) -> AgentResult:
     """Drive the model: while it requests tools, execute them and feed the
     results back; apply context compaction, tool-output bounding, repeat-call
@@ -180,6 +181,10 @@ async def run_agent_loop(
                 tool = tool_map.get(call.name)
                 if tool is None:
                     return f"error: unknown tool '{call.name}'"
+                if tool_policy is not None:
+                    denied = tool_policy.authorize(tool)
+                    if denied is not None:
+                        return denied
                 try:
                     raw = await tool.run(call.input)
                     return bound_tool_output(str(raw), policy.max_tool_output_chars)

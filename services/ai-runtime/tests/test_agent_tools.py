@@ -191,14 +191,16 @@ async def test_http_request_blocks_rebind_to_private(monkeypatch):
 
 async def test_custom_node_tool_uses_executor_contract(monkeypatch):
     capture: dict = {}
-    _patch_httpx(monkeypatch, _FakeResp(payload={"output_json": '{"label":"spam"}'}), capture)
+    body_bytes = json.dumps({"output_json": '{"label":"spam"}'}).encode("utf-8")
+    _patch_httpx(monkeypatch, _FakeResp(chunks=[body_bytes]), capture)
     tool = custom_node_tool(
-        {"name": "classify", "url": "http://nodes.local/nodes/classify", "description": "classify text"}
+        {"name": "classify", "url": "http://nodes.local/nodes/classify", "description": "classify text"},
+        allow_hosts=["nodes.local"],
     )
     out = await tool.run({"text": "buy now"})
     assert out == '{"label":"spam"}'
-    assert capture["json"]["node_id"] == "classify"
-    assert json.loads(capture["json"]["input_json"]) == {"text": "buy now"}
+    assert capture["build"]["json"]["node_id"] == "classify"
+    assert json.loads(capture["build"]["json"]["input_json"]) == {"text": "buy now"}
 
 
 def test_build_tools_wires_new_tools():

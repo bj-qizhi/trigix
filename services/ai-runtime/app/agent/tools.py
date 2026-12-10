@@ -35,6 +35,38 @@ class Tool:
     input_schema: dict
     run: ToolRun
     cleanup: Callable[[], Awaitable[None]] | None = None
+    source: str = "builtin"
+    permissions: tuple[str, ...] = ()
+    requires_approval: bool = False
+
+
+@dataclass
+class ToolPolicy:
+    """Per-run permission and approval guard evaluated before every tool call."""
+
+    allowed_permissions: set[str] | None = None
+    denied_tools: set[str] = None  # type: ignore[assignment]
+    auto_approve: bool = False
+
+    def __post_init__(self) -> None:
+        if self.denied_tools is None:
+            self.denied_tools = set()
+
+    def authorize(self, tool: Tool) -> str | None:
+        if tool.name in self.denied_tools:
+            return f"error: tool '{tool.name}' is denied by policy"
+        if self.allowed_permissions is not None and tool.permissions:
+            missing = [p for p in tool.permissions if p not in self.allowed_permissions]
+            if missing:
+                return (
+                    f"error: tool '{tool.name}' requires ungranted permissions: "
+                    f"{', '.join(sorted(missing))}"
+                )
+        if tool.requires_approval and not self.auto_approve:
+            return (
+                f"error: tool '{tool.name}' requires explicit approval before execution"
+            )
+        return None
 
 
 # ── Calculator (sandboxed arithmetic, no eval) ──────────────────────────────
@@ -194,48 +226,84 @@ def is_safe_url(
     return allowed, reason
 
 
+async def _egress_send(
+    method: str,
+    url: str,
+    *,
+    allow_hosts: list[str] | None,
+    allow_public: bool,
+    headers: dict[str, str] | None = None,
+    json_body: Any = None,
+    content_body: str | None = None,
+    timeout: float = 15.0,
+) -> tuple[int, str, dict[str, str]] | str:
+    """Send an HTTP request through the locked-down egress boundary (default-deny,
+    SSRF validation, DNS-rebinding-safe IP pinning, no redirects, bounded body).
+
+    Returns ``(status_code, body_text, response_headers)`` on success or an
+    ``"error: ..."`` string on policy/transport failure.
+    """
+    allowed, pinned_ip, reason = _egress_target(url, allow_hosts, allow_public)
+    if not allowed:
+        return f"error: {reason}"
+
+    req_headers = dict(headers or {})
+    req_kwargs: dict[str, Any] = {}
+    if json_body is not None:
+        req_kwargs["json"] = json_body
+    elif content_body is not None:
+        req_kwargs["content"] = content_body
+
+    target = httpx.URL(url)
+    if pinned_ip is not None:
+        req_headers["Host"] = target.host
+        req_kwargs["extensions"] = {"sni_hostname": target.host}
+        target = target.copy_with(host=pinned_ip)
+    if req_headers:
+        req_kwargs["headers"] = req_headers
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            request = client.build_request(method, target, **req_kwargs)
+            resp = await client.send(request, stream=True)
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) >= _MAX_RESPONSE_BYTES:
+                    break
+            await resp.aclose()
+        text = bytes(buf).decode("utf-8", errors="replace")
+        raw_headers = getattr(resp, "headers", None) or {}
+        resp_headers = {k.lower(): v for k, v in raw_headers.items()}
+        return resp.status_code, text, resp_headers
+    except httpx.HTTPError as exc:
+        return f"error: request failed: {exc}"
+
+
 def http_request_tool(
     allow_hosts: list[str] | None = None, allow_public: bool = False
 ) -> Tool:
     async def run(args: dict) -> str:
         url = str(args.get("url", ""))
         method = str(args.get("method", "GET")).upper()
-        allowed, pinned_ip, reason = _egress_target(url, allow_hosts, allow_public)
-        if not allowed:
-            return f"error: {reason}"
-
         headers = dict(args["headers"]) if isinstance(args.get("headers"), dict) else {}
         body = args.get("body")
-        req_kwargs: dict[str, Any] = {}
-        if isinstance(body, (dict, list)):
-            req_kwargs["json"] = body
-        elif body is not None:
-            req_kwargs["content"] = str(body)
-
-        target = httpx.URL(url)
-        if pinned_ip is not None:
-            # Connect to the exact validated IP, keep the real Host, and verify
-            # TLS against the hostname — closes the DNS-rebinding window.
-            headers["Host"] = target.host
-            req_kwargs["extensions"] = {"sni_hostname": target.host}
-            target = target.copy_with(host=pinned_ip)
-        if headers:
-            req_kwargs["headers"] = headers
-
-        try:
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
-                request = client.build_request(method, target, **req_kwargs)
-                resp = await client.send(request, stream=True)
-                buf = bytearray()
-                async for chunk in resp.aiter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) >= _MAX_RESPONSE_BYTES:
-                        break
-                await resp.aclose()
-            text = bytes(buf).decode("utf-8", errors="replace")
-            return json.dumps({"status": resp.status_code, "body": text[:8000]})
-        except httpx.HTTPError as exc:
-            return f"error: request failed: {exc}"
+        json_body = body if isinstance(body, (dict, list)) else None
+        content_body = str(body) if (body is not None and json_body is None) else None
+        outcome = await _egress_send(
+            method,
+            url,
+            allow_hosts=allow_hosts,
+            allow_public=allow_public,
+            headers=headers,
+            json_body=json_body,
+            content_body=content_body,
+            timeout=15.0,
+        )
+        if isinstance(outcome, str):
+            return outcome
+        status, text, _resp_headers = outcome
+        return json.dumps({"status": status, "body": text[:8000]})
 
     return Tool(
         name="http_request",
@@ -251,18 +319,26 @@ def http_request_tool(
             "required": ["url"],
         },
         run=run,
+        permissions=("net:http",),
     )
 
 
 # ── Custom workflow node exposed as a tool ──────────────────────────────────
 
 
-def custom_node_tool(spec: dict) -> Tool:
+def custom_node_tool(
+    spec: dict,
+    *,
+    allow_hosts: list[str] | None = None,
+    allow_public: bool = False,
+) -> Tool:
     """Wrap a registered custom node (served over the executor's HTTP contract)
-    as an agent tool, so the agent can reuse the tenant's own nodes."""
+    as an agent tool, subject to the same SSRF/egress policy as http_request."""
     name = str(spec["name"])
     url = str(spec["url"])
     node_config = spec.get("config") if isinstance(spec.get("config"), dict) else {}
+    perms = tuple(str(p) for p in (spec.get("permissions") or ("custom_node:invoke",)))
+    requires_approval = bool(spec.get("requires_approval", False))
 
     async def run(args: dict) -> str:
         payload = {
@@ -271,19 +347,35 @@ def custom_node_tool(spec: dict) -> Tool:
             "input_json": json.dumps(args),
             "node_outputs": {},
         }
+        outcome = await _egress_send(
+            "POST",
+            url,
+            allow_hosts=allow_hosts,
+            allow_public=allow_public,
+            json_body=payload,
+            timeout=30.0,
+        )
+        if isinstance(outcome, str):
+            return outcome
+        status, text, _resp_headers = outcome
+        if status >= 400:
+            return f"error: custom node returned HTTP {status}: {text[:500]}"
         try:
-            async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
-                resp = await client.post(url, json=payload)
-            resp.raise_for_status()
-            return resp.json().get("output_json", resp.text)[:8000]
-        except httpx.HTTPError as exc:
-            return f"error: custom node call failed: {exc}"
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and "output_json" in parsed:
+                return str(parsed["output_json"])[:8000]
+        except json.JSONDecodeError:
+            pass
+        return text[:8000]
 
     return Tool(
         name=name,
         description=str(spec.get("description", f"Call the '{name}' custom node.")),
         input_schema=spec.get("input_schema") or {"type": "object", "properties": {}},
         run=run,
+        source="custom_node",
+        permissions=perms,
+        requires_approval=requires_approval,
     )
 
 
@@ -618,5 +710,11 @@ def build_tools(
             )
     for spec in node_tools or []:
         if spec.get("name") and spec.get("url"):
-            tools.append(custom_node_tool(spec))
+            tools.append(
+                custom_node_tool(
+                    spec,
+                    allow_hosts=http_allow_hosts,
+                    allow_public=http_allow_public,
+                )
+            )
     return tools
