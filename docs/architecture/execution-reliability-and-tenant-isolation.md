@@ -159,8 +159,39 @@ verify that a Tenant cannot retrieve another Tenant's records.
 Services that create tenant-bearing tables at runtime after the platform
 migrations have completed must enable RLS and install the same
 `tenant_isolation` policy as part of their idempotent schema initialization. The
-AI Runtime's `af_kb_chunks` table follows this rule, and its live pgvector test
-asserts both RLS enablement and policy presence.
+AI Runtime's `af_kb_chunks`, `af_agent_session_summaries`,
+`af_agent_session_memories`, and `af_agent_long_term_memories` tables all follow
+this rule, setting `app.tenant_id` per transaction and asserting RLS enablement
+and policy presence.
+
+## Context engineering and layered Agent memory
+
+The AI Runtime (`services/ai-runtime`) enforces bounded context windows,
+deadlock guards, and tenant-isolated layered memory for Agent executions:
+
+- **Token budgeting and two-stage compaction (`app/agent/context.py`)**:
+  Individual tool outputs are bounded (`max_tool_output_chars`) preserving head
+  and tail. Before each LLM turn, `compact_messages` estimates CJK-aware token
+  usage against `max_context_tokens`, first folding older `tool_result` payloads
+  outside the recent turn window while preserving valid `tool_use` /
+  `tool_result` pairing, and then collapsing oldest intermediate turn pairs into
+  a structured summary block when still over budget.
+- **Deadlock and token circuit breakers**: `LoopGuard` blocks repeated identical
+  tool invocations past `max_repeat_tool_calls` without re-executing side
+  effects and halts deadlocked loops with `stop_reason: "loop_detected"`.
+  Optional `max_total_tokens` (node config or `AGENT_MAX_TOTAL_TOKENS`) halts
+  runaway runs with `stop_reason: "token_budget_exceeded"` and
+  `_agent_truncated: true`.
+- **Layered memory (`app/memory/`)**:
+  - `SessionMemory` (`af_agent_session_memories` + `af_agent_session_summaries`)
+    stores bounded ordered turns per `(tenant_id, session_id)`, rolling overflow
+    into a concise session summary and injecting prior history when `session_id`
+    is configured on an Agent Node.
+  - `LongTermMemory` (`af_agent_long_term_memories`) stores pgvector-embedded
+    facts/preferences keyed by `(tenant_id, namespace, key)` with hybrid vector
+    and lexical retrieval, exposed via `/v1/memory/*`, automatic prompt recall
+    (`<recalled_memory>`), and host-tenant-bound `memory_search` /
+    `memory_write` Agent tools.
 
 For the database policies to enforce isolation, production must connect through
 a non-owner application role and set `app.tenant_id` for each transaction. Table

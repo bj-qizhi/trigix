@@ -12,13 +12,16 @@ from fastapi import FastAPI, Header, HTTPException, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from .agent.context import ContextPolicy
 from .agent.loop import run_agent_loop
 from .agent.tools import build_tools
+from .memory.router import get_memory_store, router as memory_router
 from .model_gateway import build_llm
 from .rag.router import router as rag_router
 
 app = FastAPI(title="Trigix AI Runtime")
 app.include_router(rag_router)
+app.include_router(memory_router)
 
 # Active execution tasks keyed by (tenant_id, execution_id) so an explicit
 # DELETE /v1/executions/{execution_id} cancels in-flight buffered or streaming
@@ -85,9 +88,24 @@ def _build_llm(config: dict[str, Any], model: str, max_tokens: int):
     return build_llm(config, model, max_tokens)
 
 
+def _build_context_policy(config: dict[str, Any]) -> ContextPolicy:
+    env_max_total = os.environ.get("AGENT_MAX_TOTAL_TOKENS", "").strip()
+    raw_total = config.get("max_total_tokens")
+    if raw_total is None and env_max_total.isdigit():
+        raw_total = int(env_max_total)
+    max_total = int(raw_total) if raw_total is not None and int(raw_total) > 0 else None
+    return ContextPolicy(
+        max_context_tokens=int(config.get("max_context_tokens", 24_000)),
+        max_tool_output_chars=int(config.get("max_tool_output_chars", 12_000)),
+        keep_recent_turns=int(config.get("keep_recent_turns", 2)),
+        max_total_tokens=max_total,
+        max_repeat_tool_calls=int(config.get("max_repeat_tool_calls", 3)),
+    )
+
+
 async def _prepare_agent(request: AgentNodeRequest):
-    """Resolve everything a run needs (llm, prompts, tools) from the request.
-    Shared by the buffered and streaming agent endpoints."""
+    """Resolve everything a run needs (llm, prompts, tools, memory, policy)
+    from the request. Shared by the buffered and streaming agent endpoints."""
     config = request.node_config
     model = config.get("model", "claude-sonnet-4-6")
     system_prompt = config.get("system_prompt", "You are a helpful AI assistant.")
@@ -117,6 +135,61 @@ async def _prepare_agent(request: AgentNodeRequest):
             store = await get_store()
         except Exception:
             store = None  # no DB → rag_search silently unavailable
+
+    # Prefer authenticated host tenant_id; fall back to config only when unset.
+    effective_tenant = (request.tenant_id or "").strip() or str(
+        config.get("tenant_id", "tenant-1")
+    ).strip()
+    session_id = _resolve_template(
+        str(config.get("session_id") or ""), request.input_json, request.node_outputs
+    ).strip()
+    memory_namespace = (
+        _resolve_template(
+            str(config.get("memory_namespace") or "default"),
+            request.input_json,
+            request.node_outputs,
+        ).strip()
+        or "default"
+    )
+    memory_enabled = (
+        "memory" in tool_names
+        or bool(session_id)
+        or bool(config.get("memory_recall"))
+    )
+    memory_store = await get_memory_store() if memory_enabled else None
+
+    initial_history: list[dict[str, Any]] = []
+    if memory_store is not None and effective_tenant:
+        if session_id:
+            session_limit = max(1, min(int(config.get("session_max_messages", 20)), 100))
+            session_state = await memory_store.get_session(
+                effective_tenant, session_id, limit=session_limit
+            )
+            if session_state.summary:
+                system_prompt += (
+                    "\n\n<session_summary>\n"
+                    f"{session_state.summary}\n"
+                    "</session_summary>"
+                )
+            initial_history = [
+                {"role": m.role, "content": m.content} for m in session_state.messages
+            ]
+
+        auto_recall = bool(config.get("memory_recall")) or (
+            "memory" in tool_names and bool(config.get("memory_auto_recall", True))
+        )
+        if auto_recall and user_message.strip():
+            recall_k = max(1, min(int(config.get("memory_top_k", 5)), 20))
+            recalled = await memory_store.search_long_term(
+                effective_tenant,
+                user_message,
+                namespace=memory_namespace,
+                top_k=recall_k,
+            )
+            if recalled:
+                lines = "\n".join(f"- [{h.key}] {h.content}" for h in recalled)
+                system_prompt += f"\n\n<recalled_memory>\n{lines}\n</recalled_memory>"
+
     node_tools = config.get("node_tools") if isinstance(config.get("node_tools"), list) else []
     http_allow_hosts = config.get("http_allow_hosts")
     if not isinstance(http_allow_hosts, list):
@@ -128,7 +201,7 @@ async def _prepare_agent(request: AgentNodeRequest):
     tools = build_tools(
         tool_names,
         store=store,
-        tenant_id=str(config.get("tenant_id", "tenant-1")),
+        tenant_id=effective_tenant,
         default_kb=str(config.get("kb", "")),
         node_tools=node_tools,
         http_allow_hosts=http_allow_hosts,
@@ -141,10 +214,18 @@ async def _prepare_agent(request: AgentNodeRequest):
         browser_allowed_actions=config.get("browser_allowed_actions"),
         browser_max_steps=int(config.get("browser_max_steps", 12)),
         browser_max_duration_seconds=int(config.get("browser_max_duration_seconds", 120)),
+        memory_store=memory_store,
+        memory_namespace=memory_namespace,
     )
     max_iterations = int(config.get("max_iterations", 6))
     llm = _build_llm(config, model, max_tokens)
-    return llm, system_prompt, user_message, tools, max_iterations
+    policy = _build_context_policy(config)
+    session_meta = (
+        (memory_store, effective_tenant, session_id, int(config.get("session_max_messages", 20)))
+        if (memory_store is not None and effective_tenant and session_id)
+        else None
+    )
+    return llm, system_prompt, user_message, tools, max_iterations, policy, initial_history, session_meta
 
 
 def _assemble_output(result) -> str:
@@ -161,16 +242,57 @@ def _assemble_output(result) -> str:
         parsed.setdefault("_agent_steps", result.steps)
         stop_reason = getattr(result, "stop_reason", "end_turn")
         parsed.setdefault("_agent_stop_reason", stop_reason)
-        if stop_reason == "max_iterations":
+        if stop_reason != "end_turn":
             parsed.setdefault("_agent_truncated", True)
+        compactions = int(getattr(result, "compactions", 0) or 0)
+        if compactions > 0:
+            parsed.setdefault("_agent_compactions", compactions)
     return json.dumps(parsed)
+
+
+async def _persist_session_turn(session_meta, user_message: str, assistant_output: str) -> None:
+    if session_meta is None:
+        return
+    memory_store, tenant_id, session_id, max_messages = session_meta
+    await memory_store.append_session_messages(
+        tenant_id,
+        session_id,
+        [("user", user_message), ("assistant", assistant_output)],
+        max_messages=max_messages,
+    )
+
+
+def _unpack_prepared(prepared: tuple):
+    # Backwards-compatible with tests that monkeypatch `_prepare_agent` to
+    # return the historical 5-tuple `(llm, system, user, tools, max_iterations)`.
+    if len(prepared) == 5:
+        llm, system_prompt, user_message, tools, max_iterations = prepared
+        return llm, system_prompt, user_message, tools, max_iterations, None, None, None
+    return prepared
 
 
 @app.post("/v1/nodes/agent", response_model=AgentNodeResponse)
 async def run_agent_node(request: AgentNodeRequest) -> AgentNodeResponse:
-    llm, system_prompt, user_message, tools, max_iterations = await _prepare_agent(request)
+    (
+        llm,
+        system_prompt,
+        user_message,
+        tools,
+        max_iterations,
+        policy,
+        initial_history,
+        session_meta,
+    ) = _unpack_prepared(await _prepare_agent(request))
     task = asyncio.create_task(
-        run_agent_loop(llm, system_prompt, user_message, tools, max_iterations)
+        run_agent_loop(
+            llm,
+            system_prompt,
+            user_message,
+            tools,
+            max_iterations,
+            context_policy=policy,
+            initial_history=initial_history,
+        )
     )
     reg_key = _register_execution_task(request.tenant_id, request.execution_id, task)
     try:
@@ -182,6 +304,7 @@ async def run_agent_node(request: AgentNodeRequest) -> AgentNodeResponse:
     finally:
         _unregister_execution_task(reg_key, task)
 
+    await _persist_session_turn(session_meta, user_message, result.output)
     return AgentNodeResponse(output_json=_assemble_output(result))
 
 
@@ -191,7 +314,16 @@ async def run_agent_node_stream(request: AgentNodeRequest) -> StreamingResponse:
     model generates text, then a final `data: {"done": true, "output_json": ...}`
     (or `{"error": ...}`). The buffered endpoint above is unchanged; callers that
     don't want live tokens keep using it."""
-    llm, system_prompt, user_message, tools, max_iterations = await _prepare_agent(request)
+    (
+        llm,
+        system_prompt,
+        user_message,
+        tools,
+        max_iterations,
+        policy,
+        initial_history,
+        session_meta,
+    ) = _unpack_prepared(await _prepare_agent(request))
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
 
@@ -202,9 +334,16 @@ async def run_agent_node_stream(request: AgentNodeRequest) -> StreamingResponse:
     async def drive() -> None:
         try:
             result = await run_agent_loop(
-                llm, system_prompt, user_message, tools, max_iterations,
+                llm,
+                system_prompt,
+                user_message,
+                tools,
+                max_iterations,
                 on_text_delta=on_delta,
+                context_policy=policy,
+                initial_history=initial_history,
             )
+            await _persist_session_turn(session_meta, user_message, result.output)
             payload = {"done": True, "output_json": _assemble_output(result)}
         except asyncio.CancelledError:
             payload = {"cancelled": True, "error": "ExecutionCancelled"}
