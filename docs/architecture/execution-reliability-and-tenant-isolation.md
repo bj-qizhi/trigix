@@ -160,9 +160,9 @@ Services that create tenant-bearing tables at runtime after the platform
 migrations have completed must enable RLS and install the same
 `tenant_isolation` policy as part of their idempotent schema initialization. The
 AI Runtime's `af_kb_chunks`, `af_agent_session_summaries`,
-`af_agent_session_memories`, and `af_agent_long_term_memories` tables all follow
-this rule, setting `app.tenant_id` per transaction and asserting RLS enablement
-and policy presence.
+`af_agent_session_memories`, `af_agent_long_term_memories`, and
+`af_agent_skills` tables all follow this rule, setting `app.tenant_id` per
+transaction and asserting RLS enablement and policy presence.
 
 ## Context engineering and layered Agent memory
 
@@ -192,6 +192,31 @@ deadlock guards, and tenant-isolated layered memory for Agent executions:
     and lexical retrieval, exposed via `/v1/memory/*`, automatic prompt recall
     (`<recalled_memory>`), and host-tenant-bound `memory_search` /
     `memory_write` Agent tools.
+
+## Unified Tool governance, MCP Client, and Skill/Capability runtime
+
+Agent tools across built-ins, custom nodes, MCP servers, and Skills share a
+single `Tool` + `ToolPolicy` governance contract in `services/ai-runtime`:
+
+- **Unified permission and approval enforcement (`ToolPolicy`)**: Every `Tool`
+  carries `source`, `permissions`, and `requires_approval`. Before invoking any
+  tool, `run_agent_loop` checks `denied_tools`, `allowed_permissions`, and
+  `requires_approval` (failing closed unless `auto_approve_tools` is explicitly
+  granted). `custom_node_tool` routes outbound calls through the same
+  `_egress_send` SSRF and IP-pinning boundary as `http_request`.
+- **Standard MCP Client (`app/mcp/client.py`)**: Discovers remote tools via
+  JSON-RPC 2.0 `tools/list` and executes them via `tools/call` (supporting both
+  JSON and Streamable HTTP SSE responses), enforcing default-deny egress /
+  `mcp_allow_hosts`, per-server `tool_allowlist`, namespaced tool IDs
+  (`mcp_<server>__<tool>`), and `ToolPolicy` permissions.
+- **Runtime Capability/Skill registry (`app/skills/`)**: Aligned with
+  `templates/capability/manifest.yaml`, `af_agent_skills` (RLS-enforced) stores
+  immutable semantic versions per `(tenant_id, name)` with `/v1/skills/*`
+  registration, activation, and deprecation APIs. Agent executions use
+  two-level progressive disclosure: Level 1 injects a compact
+  `<available_skills>` catalog without bloating the prompt, while Level 2
+  exposes the tenant-bound `skill_load(name, version?)` tool (plus optional
+  `active_skills` version pinning).
 
 For the database policies to enforce isolation, production must connect through
 a non-owner application role and set `app.tenant_id` for each transaction. Table
