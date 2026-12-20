@@ -1658,12 +1658,17 @@ where
                 let tenant = tenant_id.to_string();
                 let exec_id = execution_id.to_string();
                 tokio::spawn(async move {
-                    let _ = reqwest::Client::new()
+                    let mut req = reqwest::Client::new()
                         .delete(format!("{base}/v1/executions/{exec_id}"))
                         .header("x-trigix-tenant-id", tenant)
-                        .timeout(std::time::Duration::from_secs(3))
-                        .send()
-                        .await;
+                        .timeout(std::time::Duration::from_secs(3));
+                    if let Ok(token) = std::env::var("AI_RUNTIME_AUTH_TOKEN") {
+                        let trimmed = token.trim();
+                        if !trimmed.is_empty() {
+                            req = req.bearer_auth(trimmed);
+                        }
+                    }
+                    let _ = req.send().await;
                 });
             }
         }

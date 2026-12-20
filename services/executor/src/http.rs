@@ -269,8 +269,7 @@ async fn cancel_execution(
         let exec_id = execution_id.clone();
         tokio::spawn(async move {
             let url = format!("{}/v1/executions/{exec_id}", base_url.trim_end_matches('/'));
-            let _ = client
-                .delete(url)
+            let _ = crate::executor::with_ai_runtime_auth(client.delete(url))
                 .header("x-trigix-tenant-id", tenant)
                 .timeout(std::time::Duration::from_secs(3))
                 .send()

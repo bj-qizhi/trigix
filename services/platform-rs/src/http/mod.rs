@@ -13,8 +13,10 @@ mod desktop_updates;
 mod event_subscriptions;
 mod executions;
 mod forms;
+mod memory;
 mod orgs;
 mod rag;
+mod skills;
 mod sso;
 mod system;
 mod voice_conversations;
@@ -1188,8 +1190,10 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .merge(event_subscriptions::routes())
         .merge(executions::routes())
         .merge(forms::routes())
+        .merge(memory::routes())
         .merge(orgs::routes())
         .merge(rag::routes())
+        .merge(skills::routes())
         .merge(sso::routes())
         .merge(system::routes())
         .merge(webhooks::routes())
@@ -2363,13 +2367,27 @@ fn ai_runtime_base() -> Result<String, ApiError> {
         })
 }
 
-async fn rag_forward_json(
+fn with_ai_runtime_auth(builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match std::env::var("AI_RUNTIME_AUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(token) => builder.bearer_auth(token),
+        None => builder,
+    }
+}
+
+async fn ai_runtime_forward_json(
     builder: reqwest::RequestBuilder,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let resp = builder.send().await.map_err(|e| ApiError {
-        status: StatusCode::BAD_GATEWAY,
-        message: format!("AI runtime unreachable: {e}"),
-    })?;
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let resp = with_ai_runtime_auth(builder)
+        .send()
+        .await
+        .map_err(|e| ApiError {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!("AI runtime unreachable: {e}"),
+        })?;
     let status = resp.status();
     let val: serde_json::Value = resp.json().await.map_err(|e| ApiError {
         status: StatusCode::BAD_GATEWAY,
@@ -2385,7 +2403,15 @@ async fn rag_forward_json(
                 .to_string(),
         });
     }
-    Ok(Json(val))
+    let axum_status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
+    Ok((axum_status, Json(val)))
+}
+
+async fn rag_forward_json(
+    builder: reqwest::RequestBuilder,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (_status, body) = ai_runtime_forward_json(builder).await?;
+    Ok(body)
 }
 
 #[derive(Deserialize)]
