@@ -54,6 +54,14 @@ pub mod action {
     pub const DESKTOP_EVIDENCE_RECORDED: &str = "desktop.evidence.recorded";
     pub const DESKTOP_EVIDENCE_DELETED: &str = "desktop.evidence.deleted";
     pub const DESKTOP_UPDATE_POLICY_CHANGED: &str = "desktop.update_policy_changed";
+    pub const SKILL_REGISTERED: &str = "skill.registered";
+    pub const SKILL_ACTIVATED: &str = "skill.activated";
+    pub const SKILL_DEPRECATED: &str = "skill.deprecated";
+    pub const SKILL_DELETED: &str = "skill.deleted";
+    pub const MEMORY_SESSION_APPENDED: &str = "memory.session_appended";
+    pub const MEMORY_SESSION_CLEARED: &str = "memory.session_cleared";
+    pub const MEMORY_LONG_TERM_WRITTEN: &str = "memory.long_term_written";
+    pub const MEMORY_LONG_TERM_DELETED: &str = "memory.long_term_deleted";
 }
 
 fn unix_now() -> u64 {

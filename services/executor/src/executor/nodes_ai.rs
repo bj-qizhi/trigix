@@ -392,12 +392,9 @@ pub(super) async fn execute_rag(
         None => return NodeExecutionResult::failed("RAG node missing 'query'"),
     };
     let query = resolve_template(query_tmpl, context);
-    let tenant_id = cfg
-        .get("tenant_id")
-        .and_then(|v| v.as_str())
-        .map(|s| resolve_template(s, context))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "tenant-1".to_string());
+    // Always bind RAG queries to the authoritative host execution tenant;
+    // ignore any untrusted `tenant_id` in node config to prevent cross-tenant reads.
+    let tenant_id = super::authoritative_tenant_id(context);
     let top_k = node_config_u64(node, "top_k").unwrap_or(4).clamp(1, 50);
     let mode = cfg
         .get("mode")
@@ -452,7 +449,11 @@ pub(super) async fn execute_rag(
 
         if super::nodes_stream::streaming_enabled() {
             let stream_ep = format!("{}/v1/rag/generate/stream", base_url.trim_end_matches('/'));
-            match client.post(&stream_ep).json(&request).send().await {
+            match super::with_ai_runtime_auth(client.post(&stream_ep))
+                .json(&request)
+                .send()
+                .await
+            {
                 Ok(resp) if resp.status().is_success() => {
                     return match super::nodes_stream::stream_agent(resp, &node.id).await {
                         Ok(output) => NodeExecutionResult::succeeded(output),
@@ -478,7 +479,11 @@ pub(super) async fn execute_rag(
         }
 
         let gen_ep = format!("{}/v1/rag/generate", base_url.trim_end_matches('/'));
-        return match client.post(&gen_ep).json(&request).send().await {
+        return match super::with_ai_runtime_auth(client.post(&gen_ep))
+            .json(&request)
+            .send()
+            .await
+        {
             Ok(response) if response.status().is_success() => match response.text().await {
                 Ok(body) => NodeExecutionResult::succeeded(body),
                 Err(e) => NodeExecutionResult::failed(format!(
@@ -505,7 +510,11 @@ pub(super) async fn execute_rag(
         rerank,
     };
 
-    match client.post(&endpoint).json(&request).send().await {
+    match super::with_ai_runtime_auth(client.post(&endpoint))
+        .json(&request)
+        .send()
+        .await
+    {
         Ok(response) => {
             if response.status().is_success() {
                 match response.text().await {
@@ -603,6 +612,122 @@ mod rag_tests {
         let r = execute_rag_ingest(&n, &ctx(), &c, Some("http://localhost:9")).await;
         assert!(r.error.as_deref().unwrap_or("").contains("doc_id"));
     }
+
+    #[tokio::test]
+    async fn rag_and_ingest_bind_host_tenant_and_forward_auth_token() {
+        use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        type CapturedCalls = Arc<Mutex<Vec<(String, Option<String>, serde_json::Value)>>>;
+
+        let captured: CapturedCalls = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/v1/rag/query",
+                post(
+                    |State(cap): State<CapturedCalls>,
+                     headers: HeaderMap,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        cap.lock().unwrap().push(("query".into(), auth, body));
+                        Json(serde_json::json!({ "results": [] }))
+                    },
+                ),
+            )
+            .route(
+                "/v1/rag/ingest",
+                post(
+                    |State(cap): State<CapturedCalls>,
+                     headers: HeaderMap,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        cap.lock().unwrap().push(("ingest".into(), auth, body));
+                        Json(serde_json::json!({ "doc_id": "d1", "chunks": 1 }))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&captured));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let prev_token = std::env::var("AI_RUNTIME_AUTH_TOKEN").ok();
+        let test_token = "s1-test-ai-runtime-secret-token-0123456789";
+        std::env::set_var("AI_RUNTIME_AUTH_TOKEN", test_token);
+
+        let base = format!("http://{addr}");
+        let c = reqwest::Client::new();
+        let mut context = ctx();
+        context.tenant_id = "tenant-host".into();
+
+        // Attacker attempts to spoof tenant_id in node config.
+        let query_node = rag_node(serde_json::json!({
+            "kb": "docs",
+            "query": "billing",
+            "tenant_id": "tenant-victim"
+        }));
+        let q_res = execution_core::TENANT_ID
+            .scope(Some("tenant-host".to_string()), async {
+                execute_rag(&query_node, &context, &c, Some(&base)).await
+            })
+            .await;
+
+        let ingest_node = Node {
+            id: "ing1".into(),
+            node_type: NodeType::RagIngest,
+            config: Some(serde_json::json!({
+                "kb": "docs",
+                "doc_id": "d1",
+                "text": "hello",
+                "tenant_id": "tenant-victim"
+            })),
+        };
+        let i_res = execution_core::TENANT_ID
+            .scope(Some("tenant-host".to_string()), async {
+                execute_rag_ingest(&ingest_node, &context, &c, Some(&base)).await
+            })
+            .await;
+
+        match prev_token {
+            Some(v) => std::env::set_var("AI_RUNTIME_AUTH_TOKEN", v),
+            None => std::env::remove_var("AI_RUNTIME_AUTH_TOKEN"),
+        }
+        server.abort();
+
+        assert!(
+            q_res.error.is_none(),
+            "unexpected query error: {:?}",
+            q_res.error
+        );
+        assert!(
+            i_res.error.is_none(),
+            "unexpected ingest error: {:?}",
+            i_res.error
+        );
+
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (kind, auth, body) in calls.iter() {
+            assert_eq!(
+                auth.as_deref(),
+                Some(format!("Bearer {test_token}").as_str()),
+                "{kind} missing AI_RUNTIME_AUTH_TOKEN bearer header"
+            );
+            assert_eq!(
+                body["tenant_id"], "tenant-host",
+                "{kind} must ignore spoofed node config tenant_id"
+            );
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -649,12 +774,9 @@ pub(super) async fn execute_rag_ingest(
         None => return NodeExecutionResult::failed("RAG Ingest node missing 'text'"),
     };
     let text = resolve_template(text_tmpl, context);
-    let tenant_id = cfg
-        .get("tenant_id")
-        .and_then(|v| v.as_str())
-        .map(|s| resolve_template(s, context))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "tenant-1".to_string());
+    // Always bind RAG ingest to the authoritative host execution tenant;
+    // ignore any untrusted `tenant_id` in node config to prevent cross-tenant writes.
+    let tenant_id = super::authoritative_tenant_id(context);
     let chunk_size = node_config_u64(node, "chunk_size")
         .unwrap_or(1000)
         .clamp(50, 8000);
@@ -672,7 +794,11 @@ pub(super) async fn execute_rag_ingest(
         overlap,
     };
 
-    match client.post(&endpoint).json(&request).send().await {
+    match super::with_ai_runtime_auth(client.post(&endpoint))
+        .json(&request)
+        .send()
+        .await
+    {
         Ok(response) => {
             if response.status().is_success() {
                 match response.text().await {

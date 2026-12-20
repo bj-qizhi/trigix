@@ -218,6 +218,29 @@ single `Tool` + `ToolPolicy` governance contract in `services/ai-runtime`:
   exposes the tenant-bound `skill_load(name, version?)` tool (plus optional
   `active_skills` version pinning).
 
+## AI Runtime service-to-service trust boundary and control-plane governance
+
+- **Service-to-service Bearer authentication (`AI_RUNTIME_AUTH_TOKEN`)**:
+  `services/ai-runtime/app/auth.py` enforces a pure-ASGI Bearer authentication
+  middleware mirroring `BROWSER_RUNTIME_AUTH_TOKEN`. When
+  `AI_RUNTIME_AUTH_TOKEN` is set, every route except `/healthz` requires a
+  constant-time verified `Authorization: Bearer <token>` header; when
+  `AI_RUNTIME_ENV=production` (or `TRIGIX_ENV=production`), a missing or weak
+  (`< 32` characters) token fails closed both on startup (`validate_auth_config`)
+  and per request (`503`). Both `services/executor` and `services/platform-rs`
+  attach `AI_RUNTIME_AUTH_TOKEN` on all outbound calls to AI Runtime (Agent,
+  RAG, cancellation, Skills, and Memory).
+- **Authoritative host tenant binding**:
+  - `services/executor` binds `Agent`, `Rag`, and `RagIngest` requests to the
+    host execution tenant (`execution_core::current_tenant_id()` /
+    `ExecutionContext::tenant_id`), ignoring any untrusted `tenant_id` in Node
+    configuration JSON.
+  - `services/platform-rs` proxies `/v1/skills/*` and `/v1/memory/*` through
+    the authenticated control plane (`http/skills.rs`, `http/memory.rs`),
+    deriving `tenant_id` exclusively from verified JWT `Claims`, enforcing
+    `require_write` RBAC on mutations, and recording `AuditEvent`s in
+    `Audit Log`.
+
 For the database policies to enforce isolation, production must connect through
 a non-owner application role and set `app.tenant_id` for each transaction. Table
 owners retain PostgreSQL's normal RLS bypass so schema migration remains

@@ -2,6 +2,7 @@
 # https://www.qzso.com/ · managecode@gmail.com
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
 import re
@@ -15,6 +16,7 @@ from pydantic import BaseModel
 from .agent.context import ContextPolicy
 from .agent.loop import run_agent_loop
 from .agent.tools import ToolPolicy, build_tools
+from .auth import AiRuntimeAuthMiddleware, validate_auth_config
 from .mcp.client import discover_mcp_tools
 from .memory.router import get_memory_store, router as memory_router
 from .model_gateway import build_llm
@@ -22,7 +24,15 @@ from .rag.router import router as rag_router
 from .skills.registry import format_skill_catalog, skill_load_tool
 from .skills.router import get_skill_registry, router as skills_router
 
-app = FastAPI(title="Trigix AI Runtime")
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    validate_auth_config()
+    yield
+
+
+app = FastAPI(title="Trigix AI Runtime", lifespan=_lifespan)
+app.add_middleware(AiRuntimeAuthMiddleware)
 app.include_router(rag_router)
 app.include_router(memory_router)
 app.include_router(skills_router)

@@ -1188,6 +1188,32 @@ struct AgentNodeResponse {
     output_json: String,
 }
 
+/// Return the configured shared Bearer secret for service-to-service calls to
+/// Trigix AI Runtime (`AI_RUNTIME_AUTH_TOKEN`), if set and non-empty.
+pub(crate) fn ai_runtime_auth_token() -> Option<String> {
+    std::env::var("AI_RUNTIME_AUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Attach `Authorization: Bearer <AI_RUNTIME_AUTH_TOKEN>` when configured.
+pub(crate) fn with_ai_runtime_auth(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match ai_runtime_auth_token() {
+        Some(token) => req.bearer_auth(token),
+        None => req,
+    }
+}
+
+/// Resolve the authoritative tenant ID from host execution context rather than
+/// untrusted node config JSON.
+pub(crate) fn authoritative_tenant_id(context: &ExecutionContext) -> String {
+    execution_core::current_tenant_id()
+        .filter(|t| !t.is_empty())
+        .or_else(|| (!context.tenant_id.is_empty()).then(|| context.tenant_id.clone()))
+        .unwrap_or_else(|| "tenant-1".to_string())
+}
+
 async fn execute_agent(
     node: &Node,
     context: &ExecutionContext,
@@ -1211,7 +1237,9 @@ async fn execute_agent(
     let endpoint = format!("{}/v1/nodes/agent", base_url.trim_end_matches('/'));
 
     let request = AgentNodeRequest {
-        tenant_id: execution_core::current_tenant_id().unwrap_or_default(),
+        tenant_id: execution_core::current_tenant_id()
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| context.tenant_id.clone()),
         execution_id: context.execution_id.clone(),
         node_id: node.id.clone(),
         node_config: config,
@@ -1226,7 +1254,11 @@ async fn execute_agent(
     // executing non-idempotent Agent tools twice.
     if nodes_stream::streaming_enabled() {
         let stream_endpoint = format!("{}/v1/nodes/agent/stream", base_url.trim_end_matches('/'));
-        match client.post(&stream_endpoint).json(&request).send().await {
+        match with_ai_runtime_auth(client.post(&stream_endpoint))
+            .json(&request)
+            .send()
+            .await
+        {
             Ok(response) if response.status().is_success() => {
                 return match nodes_stream::stream_agent(response, &node.id).await {
                     Ok(output_json) => NodeExecutionResult::succeeded(output_json),
@@ -1254,7 +1286,11 @@ async fn execute_agent(
         }
     }
 
-    match client.post(&endpoint).json(&request).send().await {
+    match with_ai_runtime_auth(client.post(&endpoint))
+        .json(&request)
+        .send()
+        .await
+    {
         Ok(response) => {
             if response.status().is_success() {
                 match response.json::<AgentNodeResponse>().await {
