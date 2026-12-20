@@ -1110,3 +1110,102 @@ async fn billing_quota_usage_and_stripe_ids() {
         "a retried/replayed event is skipped"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_server_registry_persists_with_tenant_rls_isolation() {
+    let Some(pool) = setup().await else { return };
+    use trigix_platform::mcp_servers::{
+        validate_and_build, PlatformMcpServerStore, PostgresMcpServerStore, UpsertMcpServerInput,
+    };
+
+    let store = PlatformMcpServerStore::postgres(PostgresMcpServerStore::new(pool.clone()));
+    let tenant_a = uniq("tenant_mcp_a");
+    let tenant_b = uniq("tenant_mcp_b");
+
+    let def = validate_and_build(
+        &tenant_a,
+        UpsertMcpServerInput {
+            slug: "crm-prod".into(),
+            label: "CRM Prod MCP".into(),
+            description: "Managed CRM MCP endpoint".into(),
+            url: "https://mcp.crm.example.com/rpc".into(),
+            auth_header: Some("Authorization".into()),
+            auth_scheme: Some("Bearer".into()),
+            credential_name: Some("crm_mcp_pat".into()),
+            tool_allowlist: vec!["lookup_account".into()],
+            permissions: Some(vec!["mcp:call".into(), "crm:read".into()]),
+            requires_approval: true,
+            timeout_seconds: Some(25.0),
+            enabled: true,
+        },
+    )
+    .expect("valid MCP server input");
+
+    let saved = store.upsert(def).await;
+    assert_eq!(saved.slug, "crm-prod");
+    assert_eq!(saved.credential_name.as_deref(), Some("crm_mcp_pat"));
+
+    // Tenant A can list and fetch; Tenant B sees nothing.
+    let fetched = store
+        .get_by_slug(&tenant_a, "crm-prod")
+        .await
+        .expect("tenant A should see its MCP server");
+    assert_eq!(fetched.id, saved.id);
+    assert!(store.get_by_slug(&tenant_b, "crm-prod").await.is_none());
+    assert!(store.list_by_tenant(&tenant_b).await.is_empty());
+
+    // Verify PostgreSQL RLS enforces isolation under a non-owner role.
+    sqlx::query(
+        "DO $$ BEGIN \
+           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'trigix_mcp_rls_test_role') THEN \
+             CREATE ROLE trigix_mcp_rls_test_role NOLOGIN; \
+           END IF; \
+         END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("ensure RLS test role");
+    sqlx::query("GRANT USAGE ON SCHEMA public TO trigix_mcp_rls_test_role")
+        .execute(&pool)
+        .await
+        .expect("grant schema usage");
+    sqlx::query("GRANT SELECT ON af_mcp_servers TO trigix_mcp_rls_test_role")
+        .execute(&pool)
+        .await
+        .expect("grant select on af_mcp_servers");
+
+    let mut rls = pool.begin().await.expect("begin RLS transaction");
+    sqlx::query("SET LOCAL ROLE trigix_mcp_rls_test_role")
+        .execute(&mut *rls)
+        .await
+        .expect("switch to non-owner role");
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(&tenant_b)
+        .execute(&mut *rls)
+        .await
+        .expect("set other tenant context");
+    let hidden: i64 = sqlx::query_scalar("SELECT count(*) FROM af_mcp_servers WHERE id = $1")
+        .bind(&saved.id)
+        .fetch_one(&mut *rls)
+        .await
+        .expect("query as other tenant");
+    assert_eq!(hidden, 0);
+
+    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+        .bind(&tenant_a)
+        .execute(&mut *rls)
+        .await
+        .expect("set owning tenant context");
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM af_mcp_servers WHERE id = $1")
+        .bind(&saved.id)
+        .fetch_one(&mut *rls)
+        .await
+        .expect("query as owning tenant");
+    assert_eq!(visible, 1);
+    rls.rollback().await.expect("finish RLS check");
+
+    // Cross-tenant delete is rejected; owning tenant delete succeeds.
+    assert!(!store.delete(&tenant_b, &saved.id).await);
+    assert!(store.delete(&tenant_a, &saved.slug).await);
+    assert!(store.get_by_slug(&tenant_a, "crm-prod").await.is_none());
+}

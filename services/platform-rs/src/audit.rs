@@ -62,6 +62,8 @@ pub mod action {
     pub const MEMORY_SESSION_CLEARED: &str = "memory.session_cleared";
     pub const MEMORY_LONG_TERM_WRITTEN: &str = "memory.long_term_written";
     pub const MEMORY_LONG_TERM_DELETED: &str = "memory.long_term_deleted";
+    pub const MCP_SERVER_UPSERTED: &str = "mcp_server.upserted";
+    pub const MCP_SERVER_DELETED: &str = "mcp_server.deleted";
 }
 
 fn unix_now() -> u64 {

@@ -155,6 +155,9 @@ async fn main() {
                 trigix_platform::custom_nodes::PlatformCustomNodeStore::postgres(
                     trigix_platform::custom_nodes::PostgresCustomNodeStore::new(pool.clone()),
                 );
+            let mcp_server_store = trigix_platform::mcp_servers::PlatformMcpServerStore::postgres(
+                trigix_platform::mcp_servers::PostgresMcpServerStore::new(pool.clone()),
+            );
             let device_pairing_store =
                 trigix_platform::device_pairing::PlatformDevicePairingStore::postgres(pool.clone());
             let desktop_command_store =
@@ -210,6 +213,7 @@ async fn main() {
                 billing_store,
                 sso_store,
                 custom_node_store,
+                mcp_server_store,
                 device_pairing_store,
                 desktop_command_store,
                 desktop_evidence_store,
