@@ -449,16 +449,40 @@ async fn resolve_json_value<S: CredentialStore>(
 ) -> serde_json::Value {
     match value {
         serde_json::Value::String(s) => {
-            if let Some(rest) = s
-                .strip_prefix("{{credential.")
-                .and_then(|r| r.strip_suffix("}}"))
-            {
-                if let Ok(Some(v)) = store.get_by_name(tenant_id, rest).await {
-                    *any = true;
-                    return serde_json::Value::String(v);
+            if !s.contains("{{credential.") {
+                return value.clone();
+            }
+            let mut out = String::with_capacity(s.len());
+            let mut rest = s.as_str();
+            let mut changed = false;
+            while let Some(start) = rest.find("{{credential.") {
+                out.push_str(&rest[..start]);
+                let after_prefix = &rest[start + "{{credential.".len()..];
+                if let Some(end) = after_prefix.find("}}") {
+                    let name = &after_prefix[..end];
+                    if !name.is_empty() {
+                        if let Ok(Some(secret)) = store.get_by_name(tenant_id, name).await {
+                            out.push_str(&secret);
+                            changed = true;
+                            rest = &after_prefix[end + 2..];
+                            continue;
+                        }
+                    }
+                    out.push_str(&rest[start..start + "{{credential.".len() + end + 2]);
+                    rest = &after_prefix[end + 2..];
+                } else {
+                    out.push_str(&rest[start..]);
+                    rest = "";
+                    break;
                 }
             }
-            value.clone()
+            out.push_str(rest);
+            if changed {
+                *any = true;
+                serde_json::Value::String(out)
+            } else {
+                value.clone()
+            }
         }
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::new();

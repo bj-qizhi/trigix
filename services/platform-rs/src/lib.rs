@@ -24,6 +24,7 @@ pub mod execution;
 pub mod execution_bus;
 pub mod form;
 pub mod http;
+pub mod mcp_servers;
 pub mod openapi;
 pub mod test_cases;
 

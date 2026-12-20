@@ -240,6 +240,16 @@ single `Tool` + `ToolPolicy` governance contract in `services/ai-runtime`:
     deriving `tenant_id` exclusively from verified JWT `Claims`, enforcing
     `require_write` RBAC on mutations, and recording `AuditEvent`s in
     `Audit Log`.
+  - **Tenant-scoped MCP Server Registry (`af_mcp_servers`, `/v1/mcp-servers`)**:
+    Stores managed MCP endpoints, `tool_allowlist`, `permissions`,
+    `requires_approval`, and a `Credential` reference (`credential_name`) under
+    PostgreSQL RLS (`tenant_isolation`); URLs with embedded userinfo secrets
+    are rejected. Agent Nodes reference managed servers via
+    `mcp_server_refs: ["<slug>"]`, which `prepare_runtime_graph` expands
+    transiently into `mcp_servers` (with `{{credential.<name>}}` header
+    templates and `mcp_allow_hosts`) right before in-memory credential
+    resolution, ensuring plaintext MCP secrets never enter stored Workflow
+    Versions, `af_executions.graph_json`, Redis Streams, or API responses.
 
 For the database policies to enforce isolation, production must connect through
 a non-owner application role and set `app.tenant_id` for each transaction. Table

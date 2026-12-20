@@ -13,6 +13,7 @@ mod desktop_updates;
 mod event_subscriptions;
 mod executions;
 mod forms;
+mod mcp_servers;
 mod memory;
 mod orgs;
 mod rag;
@@ -201,6 +202,7 @@ pub struct AppState {
     notification_store: Arc<PlatformNotificationStore>,
     sso_store: Arc<crate::sso::PlatformSsoStore>,
     custom_node_store: Arc<crate::custom_nodes::PlatformCustomNodeStore>,
+    mcp_server_store: Arc<crate::mcp_servers::PlatformMcpServerStore>,
     device_pairing_store: Arc<crate::device_pairing::PlatformDevicePairingStore>,
     device_connections: crate::device_connection::DeviceConnectionManager,
     desktop_command_store: Arc<crate::desktop_commands::PlatformDesktopCommandStore>,
@@ -279,6 +281,7 @@ pub(crate) fn default_app_state() -> AppState {
         notification_store: Arc::new(PlatformNotificationStore::default()),
         sso_store: Arc::new(crate::sso::PlatformSsoStore::default()),
         custom_node_store: Arc::new(crate::custom_nodes::PlatformCustomNodeStore::default()),
+        mcp_server_store: Arc::new(crate::mcp_servers::PlatformMcpServerStore::default()),
         device_pairing_store: Arc::new(crate::device_pairing::PlatformDevicePairingStore::default()),
         device_connections: crate::device_connection::DeviceConnectionManager::default(),
         desktop_command_store: Arc::new(
@@ -1190,6 +1193,7 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .merge(event_subscriptions::routes())
         .merge(executions::routes())
         .merge(forms::routes())
+        .merge(mcp_servers::routes())
         .merge(memory::routes())
         .merge(orgs::routes())
         .merge(rag::routes())
@@ -1290,6 +1294,7 @@ pub fn router_with_services(
         notification_store: Arc::new(PlatformNotificationStore::default()),
         sso_store: Arc::new(crate::sso::PlatformSsoStore::default()),
         custom_node_store: Arc::new(crate::custom_nodes::PlatformCustomNodeStore::default()),
+        mcp_server_store: Arc::new(crate::mcp_servers::PlatformMcpServerStore::default()),
         device_pairing_store: Arc::new(crate::device_pairing::PlatformDevicePairingStore::default()),
         device_connections: crate::device_connection::DeviceConnectionManager::default(),
         desktop_command_store: Arc::new(
@@ -1343,6 +1348,7 @@ pub fn router_with_all_stores(
     billing_store: PlatformBillingStore,
     sso_store: crate::sso::PlatformSsoStore,
     custom_node_store: crate::custom_nodes::PlatformCustomNodeStore,
+    mcp_server_store: crate::mcp_servers::PlatformMcpServerStore,
     device_pairing_store: crate::device_pairing::PlatformDevicePairingStore,
     desktop_command_store: crate::desktop_commands::PlatformDesktopCommandStore,
     desktop_evidence_store: crate::desktop_evidence::PlatformDesktopEvidenceStore,
@@ -1384,6 +1390,7 @@ pub fn router_with_all_stores(
         notification_store: Arc::new(PlatformNotificationStore::default()),
         sso_store: Arc::new(sso_store),
         custom_node_store: Arc::new(custom_node_store),
+        mcp_server_store: Arc::new(mcp_server_store),
         device_pairing_store: Arc::new(device_pairing_store),
         device_connections: crate::device_connection::DeviceConnectionManager::default(),
         desktop_command_store: Arc::new(desktop_command_store),
@@ -1632,8 +1639,14 @@ pub(super) async fn prepare_runtime_graph(
     env_set: &str,
 ) -> workflow_core::WorkflowGraph {
     let clean = strip_injected_sub_graphs(graph.clone());
-    let resolved = resolve_graph_credentials(
+    let expanded = crate::mcp_servers::expand_mcp_server_refs_in_graph(
         clean,
+        &state.mcp_server_store,
+        tenant_id,
+    )
+    .await;
+    let resolved = resolve_graph_credentials(
+        expanded,
         &state.credential_store,
         &state.env_store,
         tenant_id,
@@ -1645,6 +1658,7 @@ pub(super) async fn prepare_runtime_graph(
         &state.workflow_service,
         &state.credential_store,
         &state.env_store,
+        &state.mcp_server_store,
         tenant_id,
         env_set,
     )
@@ -1677,6 +1691,7 @@ async fn inject_sub_workflow_graphs(
     workflow_service: &PlatformWorkflowService,
     credential_store: &PlatformCredentialStore,
     env_store: &PlatformEnvVarStore,
+    mcp_server_store: &crate::mcp_servers::PlatformMcpServerStore,
     tenant_id: &str,
     env_set: &str,
 ) -> workflow_core::WorkflowGraph {
@@ -1686,6 +1701,7 @@ async fn inject_sub_workflow_graphs(
         workflow_service,
         credential_store,
         env_store,
+        mcp_server_store,
         tenant_id,
         env_set,
         0,
@@ -1700,6 +1716,7 @@ fn inject_sub_workflow_graphs_inner<'a>(
     workflow_service: &'a PlatformWorkflowService,
     credential_store: &'a PlatformCredentialStore,
     env_store: &'a PlatformEnvVarStore,
+    mcp_server_store: &'a crate::mcp_servers::PlatformMcpServerStore,
     tenant_id: &'a str,
     env_set: &'a str,
     depth: usize,
@@ -1745,8 +1762,14 @@ fn inject_sub_workflow_graphs_inner<'a>(
                     .await
                     .ok()?;
                 let clean = strip_injected_sub_graphs(version.graph);
-                let resolved = resolve_graph_credentials(
+                let with_mcp = crate::mcp_servers::expand_mcp_server_refs_in_graph(
                     clean,
+                    mcp_server_store,
+                    tenant_id,
+                )
+                .await;
+                let resolved = resolve_graph_credentials(
+                    with_mcp,
                     credential_store,
                     env_store,
                     tenant_id,
@@ -1758,6 +1781,7 @@ fn inject_sub_workflow_graphs_inner<'a>(
                     workflow_service,
                     credential_store,
                     env_store,
+                    mcp_server_store,
                     tenant_id,
                     env_set,
                     depth + 1,
